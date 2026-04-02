@@ -1,0 +1,1246 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require 'etc'
+require 'fileutils'
+require 'open3'
+require 'tempfile'
+require 'time'
+require 'rexml/document'
+require 'shellwords'
+
+module Catmonad
+  APP_NAME = 'catmonad'
+  APP_VERSION = '1.1.0'
+
+  class FatalError < StandardError; end
+
+  class Log
+    LEVELS = {
+      info:  'INFO',
+      warn:  'WARN',
+      error: 'ERROR',
+      ok:    'OK',
+      dry:   'DRY'
+    }.freeze
+
+    def initialize(dry_run:)
+      @dry_run = dry_run
+    end
+
+    def info(msg)  = puts "[#{timestamp}] [#{LEVELS[:info]}] #{msg}"
+    def warn(msg)  = puts "[#{timestamp}] [#{LEVELS[:warn]}] #{msg}"
+    def error(msg) = puts "[#{timestamp}] [#{LEVELS[:error]}] #{msg}"
+    def ok(msg)    = puts "[#{timestamp}] [#{LEVELS[:ok]}] #{msg}"
+    def dry(msg)   = puts "[#{timestamp}] [#{LEVELS[:dry]}] #{msg}"
+
+    def step(msg)
+      puts
+      info(msg)
+    end
+
+    def timestamp
+      Time.now.strftime('%Y-%m-%d %H:%M:%S')
+    end
+  end
+
+  class Shell
+    Result = Struct.new(:cmd, :stdout, :stderr, :status, keyword_init: true) do
+      def success?
+        status.to_i.zero?
+      end
+    end
+
+    def initialize(log:, dry_run:)
+      @log = log
+      @dry_run = dry_run
+    end
+
+    def capture(*cmd, allow_failure: false)
+      stdout, stderr, status = Open3.capture3(*cmd)
+      result = Result.new(cmd: cmd, stdout: stdout, stderr: stderr, status: status.exitstatus)
+      if !result.success? && !allow_failure
+        raise FatalError, "command failed (#{result.status}): #{shelljoin(cmd)}\n#{stderr.strip}"
+      end
+      result
+    end
+
+    def run(*cmd, allow_failure: false, display: true)
+      @log.info("running: #{shelljoin(cmd)}") if display
+      capture(*cmd, allow_failure: allow_failure)
+    end
+
+    def apply(*cmd, allow_failure: false, display: true)
+      if @dry_run
+        @log.dry("would run: #{shelljoin(cmd)}")
+        Result.new(cmd: cmd, stdout: '', stderr: '', status: 0)
+      else
+        run(*cmd, allow_failure: allow_failure, display: display)
+      end
+    end
+
+    def ok?(*cmd)
+      capture(*cmd, allow_failure: true).success?
+    end
+
+    def which(name)
+      ENV.fetch('PATH', '').split(File::PATH_SEPARATOR).find do |dir|
+        candidate = File.join(dir, name)
+        File.file?(candidate) && File.executable?(candidate)
+      end
+    end
+
+    def shelljoin(cmd)
+      cmd.flatten.map { |x| Shellwords.escape(x.to_s) }.join(' ')
+    end
+  end
+
+  class UserContext
+    attr_reader :username, :uid, :gid, :home, :shell
+
+    def initialize(username:, uid:, gid:, home:, shell:)
+      @username = username
+      @uid = uid
+      @gid = gid
+      @home = home
+      @shell = shell
+    end
+
+    def self.detect(shell:, log:, explicit_user: nil, dry_run: false)
+      if explicit_user
+        pw = fetch_user(explicit_user)
+        unless regular_user?(pw)
+          raise FatalError, "specified target user is not a valid regular desktop user: #{explicit_user}"
+        end
+
+        if !Process.uid.zero? && Process.uid != pw.uid && !dry_run
+          raise FatalError, "--for #{explicit_user} in apply mode requires root privileges"
+        end
+
+        if !Process.uid.zero? && Process.uid != pw.uid && dry_run
+          log.warn("simulating for user #{explicit_user} without root; filesystem ownership and access are only planned")
+        end
+
+        return from_passwd(pw, log, explicit: true)
+      end
+
+      if Process.uid.zero?
+        sudo_user = ENV['SUDO_USER']
+        return from_name(sudo_user, log) if sudo_user && sudo_user != 'root'
+
+        if ENV['PKEXEC_UID']
+          begin
+            pw = Etc.getpwuid(Integer(ENV['PKEXEC_UID']))
+            return from_passwd(pw, log)
+          rescue StandardError
+            log.warn('PKEXEC_UID was set but could not be resolved')
+          end
+        end
+
+        loginctl = shell.capture('loginctl', 'list-users', '--no-legend', allow_failure: true)
+        if loginctl.success?
+          candidates = loginctl.stdout.lines.map { |line| line.split(/\s+/)[1] }.compact.uniq
+          candidates.each do |name|
+            next if name.nil? || name == 'root'
+            begin
+              pw = Etc.getpwnam(name)
+              next unless regular_user?(pw)
+              return from_passwd(pw, log)
+            rescue ArgumentError
+              next
+            end
+          end
+        end
+
+        Etc.passwd do |pw|
+          next unless regular_user?(pw)
+          return from_passwd(pw, log)
+        end
+
+        raise FatalError, 'could not determine a non-root target desktop user'
+      end
+
+      pw = Etc.getpwuid(Process.uid)
+      unless regular_user?(pw)
+        raise FatalError, 'current user is not a regular desktop user; run with sudo as the intended user or use --for USER'
+      end
+      from_passwd(pw, log)
+    end
+
+    def self.fetch_user(name)
+      Etc.getpwnam(name)
+    rescue ArgumentError
+      raise FatalError, "specified user does not exist: #{name}"
+    end
+
+    def self.regular_user?(pw)
+      pw.uid >= 1000 &&
+        File.directory?(pw.dir) &&
+        pw.shell &&
+        !pw.shell.empty? &&
+        !pw.shell.include?('nologin') &&
+        !pw.shell.include?('false')
+    end
+
+    def self.from_name(name, log)
+      pw = Etc.getpwnam(name)
+      from_passwd(pw, log)
+    end
+
+    def self.from_passwd(pw, log, explicit: false)
+      ctx = new(username: pw.name, uid: pw.uid, gid: pw.gid, home: pw.dir, shell: pw.shell)
+      prefix = explicit ? 'explicit target desktop user' : 'target desktop user'
+      log.info("#{prefix}: #{ctx.username} (uid=#{ctx.uid}, home=#{ctx.home})")
+      ctx
+    end
+  end
+
+  class Files
+    def initialize(log:, dry_run:)
+      @log = log
+      @dry_run = dry_run
+    end
+
+    def mkdir_p(path, mode: 0o755, owner: nil, group: nil)
+      path = File.expand_path(path)
+      if Dir.exist?(path)
+        @log.info("directory already exists: #{path}")
+      elsif @dry_run
+        @log.dry("would create directory: #{path}")
+      else
+        FileUtils.mkdir_p(path, mode: mode)
+        @log.ok("created directory: #{path}")
+      end
+      set_owner_mode(path, mode: mode, owner: owner, group: group)
+    end
+
+    def write(path, content, mode: 0o644, owner: nil, group: nil)
+      path = File.expand_path(path)
+      dir = File.dirname(path)
+      mkdir_p(dir, owner: owner, group: group)
+
+      existing = File.exist?(path) ? File.read(path, mode: 'rb') : nil
+      if existing == content
+        @log.info("file already up to date: #{path}")
+        set_owner_mode(path, mode: mode, owner: owner, group: group) if File.exist?(path)
+        return :unchanged
+      end
+
+      backup(path) if File.exist?(path)
+
+      if @dry_run
+        @log.dry("would write file: #{path}")
+        return :planned
+      end
+
+      tmp = Tempfile.new(File.basename(path), dir, mode: File::RDWR | File::CREAT, encoding: 'UTF-8')
+      begin
+        tmp.write(content)
+        tmp.flush
+        tmp.fsync
+        FileUtils.mv(tmp.path, path)
+      ensure
+        tmp.close!
+      end
+
+      set_owner_mode(path, mode: mode, owner: owner, group: group)
+      @log.ok("wrote file: #{path}")
+      :written
+    end
+
+    def replace_or_append_kv(path, key, value)
+      path = File.expand_path(path)
+      current = File.exist?(path) ? File.read(path, mode: 'rb') : ''
+      rx = /^#{Regexp.escape(key)}=.*/
+      line = %(#{key}="#{value}")
+      updated =
+        if current.match?(rx)
+          current.gsub(rx, line)
+        else
+          current.sub(/\z/, current.end_with?("\n") || current.empty? ? "#{line}\n" : "\n#{line}\n")
+        end
+      write(path, updated)
+    end
+
+    def executable(path, owner: nil, group: nil)
+      return unless File.exist?(path)
+      if @dry_run
+        @log.dry("would chmod 0755 #{path}")
+      else
+        FileUtils.chmod(0o755, path)
+        FileUtils.chown(owner, group, path) if owner || group
+      end
+    end
+
+    private
+
+    def backup(path)
+      stamp = Time.now.strftime('%Y%m%d%H%M%S')
+      backup_path = "#{path}.bak.#{stamp}"
+      if @dry_run
+        @log.dry("would backup #{path} -> #{backup_path}")
+      else
+        FileUtils.cp(path, backup_path, preserve: true)
+        @log.ok("backup created: #{backup_path}")
+      end
+    end
+
+    def set_owner_mode(path, mode:, owner:, group:)
+      return unless File.exist?(path)
+      if @dry_run
+        @log.dry("would set owner/mode on #{path}")
+      else
+        FileUtils.chmod(mode, path)
+        FileUtils.chown(owner, group, path) if owner || group
+      end
+    end
+  end
+
+  class PackageResolver
+    Component = Struct.new(:name, :required, :packages, :commands, keyword_init: true)
+    Resolution = Struct.new(:component, :package, :command, :installed, keyword_init: true)
+
+    COMPONENTS = [
+      Component.new(name: :display_manager, required: true, packages: %w[lightdm xdm sddm], commands: %w[lightdm xdm sddm]),
+      Component.new(name: :display_greeter, required: false, packages: %w[lightdm-gtk-greeter slick-greeter], commands: []),
+      Component.new(name: :xorg_server, required: true, packages: %w[xorg-x11-server xorg-x11], commands: %w[Xorg]),
+      Component.new(name: :xinit, required: true, packages: %w[xorg-x11-xinit xinit], commands: %w[startx]),
+      Component.new(name: :dbus_x11, required: false, packages: %w[dbus-1-x11], commands: []),
+      Component.new(name: :xmonad, required: true, packages: %w[xmonad], commands: %w[xmonad]),
+      Component.new(name: :xmonad_contrib, required: false, packages: %w[ghc-xmonad-contrib xmonad-contrib], commands: []),
+      Component.new(name: :ghc, required: true, packages: %w[ghc], commands: %w[ghc]),
+      Component.new(name: :xmobar, required: true, packages: %w[xmobar], commands: %w[xmobar]),
+      Component.new(name: :terminal, required: true, packages: %w[xfce4-terminal kitty alacritty xterm], commands: %w[xfce4-terminal kitty alacritty xterm]),
+      Component.new(name: :launcher, required: true, packages: %w[rofi dmenu], commands: %w[rofi dmenu_run dmenu]),
+      Component.new(name: :compositor, required: true, packages: %w[picom compton], commands: %w[picom compton]),
+      Component.new(name: :wallpaper, required: true, packages: %w[feh], commands: %w[feh]),
+      Component.new(name: :notifications, required: true, packages: %w[dunst], commands: %w[dunst]),
+      Component.new(name: :policykit, required: false, packages: %w[polkit-gnome lxqt-policykit xfce-polkit mate-polkit], commands: %w[/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1 lxqt-policykit-agent xfce-polkit mate-polkit]),
+      Component.new(name: :file_manager, required: true, packages: %w[thunar dolphin pcmanfm nautilus], commands: %w[thunar dolphin pcmanfm nautilus]),
+      Component.new(name: :archive_manager, required: true, packages: %w[file-roller ark xarchiver], commands: %w[file-roller ark xarchiver]),
+      Component.new(name: :browser, required: true, packages: %w[MozillaFirefox firefox], commands: %w[firefox]),
+      Component.new(name: :editor, required: true, packages: %w[mousepad gedit kate geany], commands: %w[mousepad gedit kate geany]),
+      Component.new(name: :pdf_viewer, required: true, packages: %w[evince okular atril], commands: %w[evince okular atril]),
+      Component.new(name: :office, required: true, packages: %w[libreoffice], commands: %w[libreoffice]),
+      Component.new(name: :calculator, required: true, packages: %w[galculator gnome-calculator kcalc], commands: %w[galculator gnome-calculator kcalc]),
+      Component.new(name: :screenshot, required: true, packages: %w[flameshot spectacle xfce4-screenshooter], commands: %w[flameshot spectacle xfce4-screenshooter]),
+      Component.new(name: :clipboard, required: true, packages: %w[copyq parcellite clipit], commands: %w[copyq parcellite clipit]),
+      Component.new(name: :image_viewer, required: true, packages: %w[ristretto eog gwenview], commands: %w[ristretto eog gwenview]),
+      Component.new(name: :video_player, required: true, packages: %w[mpv vlc], commands: %w[mpv vlc]),
+      Component.new(name: :audio_player, required: true, packages: %w[audacious vlc], commands: %w[audacious vlc]),
+      Component.new(name: :audio_control, required: true, packages: %w[pavucontrol alsa-utils], commands: %w[pavucontrol amixer]),
+      Component.new(name: :network_manager, required: true, packages: %w[NetworkManager], commands: %w[nmcli]),
+      Component.new(name: :network_applet, required: true, packages: %w[NetworkManager-applet NetworkManager-gnome], commands: %w[nm-applet]),
+      Component.new(name: :network_editor, required: false, packages: %w[nm-connection-editor], commands: %w[nm-connection-editor]),
+      Component.new(name: :bluetooth, required: false, packages: %w[bluez blueman], commands: %w[bluetoothctl blueman-manager]),
+      Component.new(name: :bluetooth_applet, required: false, packages: %w[blueman], commands: %w[blueman-applet]),
+      Component.new(name: :locker, required: true, packages: %w[light-locker i3lock], commands: %w[light-locker-command i3lock]),
+      Component.new(name: :power_manager, required: false, packages: %w[xfce4-power-manager], commands: %w[xfce4-power-manager]),
+      Component.new(name: :appearance, required: false, packages: %w[lxappearance], commands: %w[lxappearance]),
+      Component.new(name: :icon_theme, required: false, packages: %w[papirus-icon-theme adwaita-icon-theme], commands: []),
+      Component.new(name: :cursor_theme, required: false, packages: %w[breeze5-cursors breeze-cursor-theme], commands: []),
+      Component.new(name: :fonts, required: false, packages: %w[noto-sans-fonts google-noto-sans-fonts dejavu-fonts jetbrains-mono-fonts], commands: []),
+      Component.new(name: :portal, required: false, packages: %w[xdg-desktop-portal xdg-desktop-portal-gtk], commands: []),
+      Component.new(name: :xdg_utils, required: false, packages: %w[xdg-utils xdg-user-dirs], commands: %w[xdg-open xdg-user-dirs-update]),
+      Component.new(name: :gvfs, required: false, packages: %w[gvfs-backends gvfs], commands: []),
+      Component.new(name: :udisks, required: false, packages: %w[udisks2 udiskie], commands: %w[udisksctl udiskie]),
+      Component.new(name: :unarchivers, required: false, packages: %w[p7zip unzip unrar], commands: %w[7z unzip unrar]),
+      Component.new(name: :theme_basics, required: false, packages: %w[gtk3-tools], commands: %w[gtk-launch]),
+      Component.new(name: :brightness, required: false, packages: %w[brightnessctl], commands: %w[brightnessctl]),
+      Component.new(name: :audio_cli, required: false, packages: %w[pamixer], commands: %w[pamixer])
+    ].freeze
+
+    attr_reader :resolutions
+
+    def initialize(shell:, log:)
+      @shell = shell
+      @log = log
+      @cache = {}
+      @resolutions = {}
+    end
+
+    def resolve_all!
+      COMPONENTS.each do |component|
+        @resolutions[component.name] = resolve(component)
+      end
+      missing = @resolutions.values.select { |r| r.component.required && r.package.nil? }
+      unless missing.empty?
+        names = missing.map { |r| r.component.name }.join(', ')
+        raise FatalError, "required package groups could not be resolved from available openSUSE packages: #{names}"
+      end
+      @resolutions
+    end
+
+    def package_for(name)
+      @resolutions.fetch(name).package
+    end
+
+    def command_for(name)
+      @resolutions.fetch(name).command
+    end
+
+    def packages_to_install
+      @resolutions.values.filter_map(&:package).uniq
+    end
+
+    def installed?(package)
+      @shell.ok?('rpm', '-q', package)
+    end
+
+    private
+
+    def resolve(component)
+      component.packages.each do |pkg|
+        next unless package_available?(pkg)
+        installed = installed?(pkg)
+        cmd = detect_command(component.commands)
+        cmd ||= component.commands.first
+        @log.info("resolved #{component.name} -> #{pkg}#{installed ? ' (installed)' : ''}")
+        return Resolution.new(component: component, package: pkg, command: cmd, installed: installed)
+      end
+      @log.warn("no package candidate resolved for #{component.name}") if component.required
+      Resolution.new(component: component, package: nil, command: component.commands.first, installed: false)
+    end
+
+    def detect_command(candidates)
+      candidates.each do |candidate|
+        if candidate.start_with?('/')
+          return candidate if File.executable?(candidate)
+        else
+          found = @shell.which(candidate)
+          return found if found
+        end
+      end
+      nil
+    end
+
+    def package_available?(package)
+      return @cache[package] if @cache.key?(package)
+
+      xml = @shell.capture('zypper', '--non-interactive', '--xmlout', 'search', '--type', 'package', '--match-exact', package, allow_failure: true)
+      available = false
+      if xml.success?
+        begin
+          doc = REXML::Document.new(xml.stdout)
+          REXML::XPath.each(doc, '//solvable') do |node|
+            name = node.attributes['name']
+            if name == package
+              available = true
+              break
+            end
+          end
+        rescue REXML::ParseException
+          available = xml.stdout.include?(package)
+        end
+      end
+
+      @cache[package] = available
+    end
+  end
+
+  class Provisioner
+    REQUIRED_COMMANDS = %w[ruby zypper rpm systemctl loginctl].freeze
+
+    def initialize(mode:, explicit_user: nil)
+      @dry_run = (mode == :test)
+      @mode = mode
+      @explicit_user = explicit_user
+      @log = Log.new(dry_run: @dry_run)
+      @shell = Shell.new(log: @log, dry_run: @dry_run)
+      @files = Files.new(log: @log, dry_run: @dry_run)
+      @resolver = PackageResolver.new(shell: @shell, log: @log)
+      @summary = []
+    end
+
+    def run
+      @log.step("#{APP_NAME} #{APP_VERSION} starting in #{@mode.to_s.upcase} mode")
+      validate_arguments_environment
+      detect_os
+      check_privileges
+      check_required_commands
+      @user = UserContext.detect(shell: @shell, log: @log, explicit_user: @explicit_user, dry_run: @dry_run)
+      refresh_repos
+      @resolver.resolve_all!
+      install_packages
+      configure_system
+      configure_user
+      finalize
+      print_summary
+    rescue FatalError => e
+      @log.error(e.message)
+      exit 1
+    rescue Interrupt
+      @log.error('interrupted')
+      exit 130
+    rescue StandardError => e
+      @log.error("#{e.class}: #{e.message}")
+      @log.error(e.backtrace.join("\n"))
+      exit 1
+    end
+
+    private
+
+    def validate_arguments_environment
+      @summary << "mode: #{@mode}"
+      @summary << "explicit target user: #{@explicit_user}" if @explicit_user
+    end
+
+    def detect_os
+      @log.step('validating operating system')
+      os_release = File.read('/etc/os-release')
+      fields = parse_os_release(os_release)
+
+      unless fields['ID'] == 'opensuse-tumbleweed' || fields['ID'] == 'opensuse-leap' || fields['ID_LIKE'].to_s.downcase.include?('suse') || fields['NAME'].to_s.downcase.include?('opensuse')
+        raise FatalError, 'unsupported system: this script targets openSUSE only'
+      end
+
+      @os_id = fields['ID']
+      @os_name = fields['PRETTY_NAME'] || fields['NAME'] || @os_id
+      @log.ok("detected #{@os_name}")
+      @summary << "os: #{@os_name}"
+    end
+
+    def parse_os_release(content)
+      hash = {}
+      content.each_line do |line|
+        next if line.strip.empty? || line.strip.start_with?('#')
+        key, value = line.split('=', 2)
+        next unless key && value
+        hash[key] = value.strip.gsub(/\A"/, '').gsub(/"\z/, '')
+      end
+      hash
+    end
+
+    def check_privileges
+      @log.step('validating privileges')
+      if @dry_run
+        if Process.uid.zero?
+          @log.ok('running dry-run as root')
+        else
+          @log.warn('running dry-run without root; simulation will still work, but write operations and some service/package actions are only planned')
+        end
+      else
+        raise FatalError, '--apply and --for USER require root privileges for system changes' unless Process.uid.zero?
+        @log.ok('running with root privileges')
+      end
+    end
+
+    def check_required_commands
+      @log.step('checking required system tools')
+      missing = REQUIRED_COMMANDS.reject { |cmd| @shell.which(cmd) }
+      raise FatalError, "missing required commands: #{missing.join(', ')}" unless missing.empty?
+      @log.ok('base system tools present')
+    end
+
+    def refresh_repos
+      @log.step('refreshing package repositories')
+      if @dry_run
+        @log.dry('would run: zypper --non-interactive refresh')
+      else
+        @shell.run('zypper', '--non-interactive', 'refresh')
+        @log.ok('repositories refreshed')
+      end
+    end
+
+    def install_packages
+      @log.step('resolving and installing package set')
+      pkgs = @resolver.packages_to_install
+      raise FatalError, 'no packages resolved; aborting' if pkgs.empty?
+
+      missing = pkgs.reject { |pkg| @resolver.installed?(pkg) }
+      already = pkgs - missing
+
+      @summary << "packages already installed: #{already.size}"
+      @summary << "packages planned/needed: #{missing.size}"
+
+      @log.info("resolved package set: #{pkgs.join(', ')}")
+      @log.info("already installed: #{already.join(', ')}") unless already.empty?
+
+      if missing.empty?
+        @log.ok('all resolved packages are already installed')
+        return
+      end
+
+      if @dry_run
+        @log.dry("would install: #{missing.join(', ')}")
+      else
+        @shell.run('zypper', '--non-interactive', 'install', '--auto-agree-with-licenses', *missing)
+        @log.ok('package installation completed')
+      end
+    end
+
+    def configure_system
+      @log.step('configuring system integration')
+      configure_display_manager
+      configure_xsession_entry
+      configure_graphical_target
+      configure_services
+    end
+
+    def configure_display_manager
+      dm = @resolver.package_for(:display_manager)
+      raise FatalError, 'no display manager could be resolved' unless dm
+
+      @files.replace_or_append_kv('/etc/sysconfig/displaymanager', 'DISPLAYMANAGER', dm)
+      @files.replace_or_append_kv('/etc/sysconfig/displaymanager', 'DEFAULT_WM', 'xmonad')
+      @summary << "display manager: #{dm}"
+
+      return unless dm == 'lightdm'
+
+      greeter = @resolver.package_for(:display_greeter)
+      conf = <<~CONF
+        [Seat:*]
+        user-session=xmonad
+        greeter-session=#{greeter == 'slick-greeter' ? 'slick-greeter' : 'lightdm-gtk-greeter'}
+      CONF
+      @files.write('/etc/lightdm/lightdm.conf.d/50-catmonad.conf', conf, mode: 0o644)
+
+      if greeter == 'lightdm-gtk-greeter'
+        greeter_conf = <<~CONF
+          [greeter]
+          theme-name=Adwaita
+          icon-theme-name=Papirus
+          cursor-theme-name=Breeze
+          font-name=Noto Sans 10
+          background=#0b1320
+          indicators=~host;~spacer;~clock;~spacer;~language;~session;~a11y;~power
+          clock-format=%A, %d %B %Y  %H:%M
+        CONF
+        @files.write('/etc/lightdm/lightdm-gtk-greeter.conf.d/50-catmonad.conf', greeter_conf, mode: 0o644)
+      end
+    end
+
+    def configure_xsession_entry
+      desktop = <<~DESKTOP
+        [Desktop Entry]
+        Version=1.0
+        Name=XMonad
+        Comment=XMonad on X11
+        Exec=xmonad
+        TryExec=xmonad
+        Type=Application
+        DesktopNames=XMonad
+        X-LightDM-DesktopName=XMonad
+      DESKTOP
+      @files.write('/usr/share/xsessions/xmonad.desktop', desktop, mode: 0o644)
+    end
+
+    def configure_graphical_target
+      if @dry_run
+        @log.dry('would set default target to graphical.target')
+      else
+        @shell.run('systemctl', 'set-default', 'graphical.target')
+      end
+    end
+
+    def configure_services
+      enable_and_maybe_start('NetworkManager.service')
+      enable_and_maybe_start('bluetooth.service', optional: true) if @resolver.package_for(:bluetooth)
+      enable_and_maybe_start('display-manager.service')
+    end
+
+    def enable_and_maybe_start(service, optional: false)
+      if @dry_run
+        @log.dry("would enable service: #{service}")
+        @log.dry("would start service if appropriate: #{service}")
+        return
+      end
+
+      result = @shell.run('systemctl', 'enable', service, allow_failure: optional)
+      unless result.success?
+        raise FatalError, "failed to enable #{service}" unless optional
+        @log.warn("optional service could not be enabled: #{service}")
+        return
+      end
+
+      if service == 'display-manager.service' && (ENV['SSH_CONNECTION'] || ENV['SSH_TTY'])
+        @log.warn('running over SSH; display manager was enabled but not started automatically')
+        return
+      end
+
+      @shell.run('systemctl', 'start', service, allow_failure: optional)
+      @log.ok("service handled: #{service}")
+    end
+
+    def configure_user
+      @log.step("configuring desktop files for #{@user.username}")
+      prepare_user_directories
+      write_wallpaper
+      write_user_helpers
+      write_xmobar_config
+      write_xmonad_config
+      write_picom_config
+      write_dunst_config
+      write_rofi_config
+      write_gtk_settings
+      update_xdg_dirs
+      compile_xmonad
+    end
+
+    def prepare_user_directories
+      %W[
+        #{@user.home}/.xmonad
+        #{@user.home}/.config
+        #{@user.home}/.config/picom
+        #{@user.home}/.config/dunst
+        #{@user.home}/.config/rofi
+        #{@user.home}/.config/gtk-3.0
+        #{@user.home}/.local/bin
+        #{@user.home}/.local/share
+        #{@user.home}/.local/share/backgrounds
+      ].each do |dir|
+        @files.mkdir_p(dir, owner: @user.uid, group: @user.gid)
+      end
+    end
+
+    def write_wallpaper
+      path = "#{@user.home}/.local/share/backgrounds/catmonad.ppm"
+      width = 1280
+      height = 720
+      content = +"P6\n#{width} #{height}\n255\n"
+      height.times do |y|
+        width.times do |x|
+          r = (10 + ((x * 30) / width) + ((y * 8) / height)).clamp(0, 255)
+          g = (40 + ((x * 110) / width) + ((y * 40) / height)).clamp(0, 255)
+          b = (24 + ((x * 70) / width) + ((y * 100) / height)).clamp(0, 255)
+          content << [r, g, b].pack('C3')
+        end
+      end
+      @files.write(path, content, mode: 0o644, owner: @user.uid, group: @user.gid)
+    end
+
+    def write_user_helpers
+      menu = <<~SH
+        #!/bin/sh
+        set -eu
+
+        CHOICE="$(
+          printf '%s\n' 'Lock' 'Logout' 'Suspend' 'Reboot' 'Shutdown' |
+          rofi -dmenu -i -p 'Session'
+        )"
+
+        [ -n "${CHOICE:-}" ] || exit 0
+
+        case "$CHOICE" in
+          Lock)
+            if command -v light-locker-command >/dev/null 2>&1; then
+              light-locker-command -l
+            elif command -v i3lock >/dev/null 2>&1; then
+              i3lock -c 101820
+            else
+              loginctl lock-session "${XDG_SESSION_ID:-self}" || true
+            fi
+            ;;
+          Logout)
+            if [ -n "${XDG_SESSION_ID:-}" ]; then
+              loginctl terminate-session "$XDG_SESSION_ID" || pkill -x xmonad || true
+            else
+              pkill -x xmonad || true
+            fi
+            ;;
+          Suspend)
+            systemctl suspend
+            ;;
+          Reboot)
+            systemctl reboot
+            ;;
+          Shutdown)
+            systemctl poweroff
+            ;;
+        esac
+      SH
+
+      screenshot = <<~SH
+        #!/bin/sh
+        set -eu
+        if command -v flameshot >/dev/null 2>&1; then
+          exec flameshot gui
+        elif command -v xfce4-screenshooter >/dev/null 2>&1; then
+          exec xfce4-screenshooter
+        elif command -v spectacle >/dev/null 2>&1; then
+          exec spectacle
+        else
+          exit 0
+        fi
+      SH
+
+      @files.write("#{@user.home}/.local/bin/catmonad-session-menu", menu, mode: 0o755, owner: @user.uid, group: @user.gid)
+      @files.write("#{@user.home}/.local/bin/catmonad-screenshot", screenshot, mode: 0o755, owner: @user.uid, group: @user.gid)
+      @files.executable("#{@user.home}/.local/bin/catmonad-session-menu", owner: @user.uid, group: @user.gid)
+      @files.executable("#{@user.home}/.local/bin/catmonad-screenshot", owner: @user.uid, group: @user.gid)
+    end
+
+    def write_xmobar_config
+      xmobar = <<~CFG
+        Config {
+          font = "xft:Noto Sans:size=10:antialias=true",
+          additionalFonts = [ "xft:JetBrains Mono:size=10:antialias=true" ],
+          bgColor = "#111827",
+          fgColor = "#e5e7eb",
+          alpha = 230,
+          position = TopSize L 100 28,
+          lowerOnStart = True,
+          hideOnStart = False,
+          allDesktops = True,
+          persistent = True,
+          iconRoot = ".",
+          commands =
+            [ Run UnsafeStdinReader
+            , Run Date "%a %d %b  %H:%M" "date" 10
+            , Run Com "sh" ["-c", "pamixer --get-volume-human 2>/dev/null || pactl get-sink-volume @DEFAULT_SINK@ | head -n1 | awk '{print $5}' || echo n/a"] "vol" 20
+            ],
+          sepChar = "%",
+          alignSep = "}{",
+          template = " %StdinReader% }{ Vol: %vol%  |  %date% "
+        }
+      CFG
+      @files.write("#{@user.home}/.xmobarrc", xmobar, mode: 0o644, owner: @user.uid, group: @user.gid)
+    end
+
+    def write_xmonad_config
+      terminal = command_or_fallback(:terminal, 'xterm')
+      browser = command_or_fallback(:browser, 'firefox')
+      launcher = if @resolver.package_for(:launcher) == 'rofi'
+                   'rofi -show drun'
+                 else
+                   'dmenu_run'
+                 end
+      file_manager = command_or_fallback(:file_manager, 'thunar')
+      editor = command_or_fallback(:editor, 'mousepad')
+      pdf_viewer = command_or_fallback(:pdf_viewer, 'evince')
+      calculator = command_or_fallback(:calculator, 'galculator')
+      screenshot = "#{@user.home}/.local/bin/catmonad-screenshot"
+      session_menu = "#{@user.home}/.local/bin/catmonad-session-menu"
+      locker = if @resolver.package_for(:locker) == 'light-locker'
+                 'light-locker-command -l'
+               else
+                 'i3lock -c 101820'
+               end
+      policykit = policykit_command
+      nm_applet = command_or_fallback(:network_applet, 'nm-applet')
+      bluetooth_applet = command_or_fallback(:bluetooth_applet, 'blueman-applet')
+      compositor = command_or_fallback(:compositor, 'picom')
+      wallpaper = "#{@user.home}/.local/share/backgrounds/catmonad.ppm"
+      power_manager = command_for_optional(:power_manager)
+      clipboard = command_or_fallback(:clipboard, 'copyq')
+      notifications = command_or_fallback(:notifications, 'dunst')
+      udiskie = command_for_optional(:udisks) == 'udiskie' || command_or_fallback(:udisks, 'udiskie') == 'udiskie' ? 'udiskie -t' : nil
+
+      startup_lines = [
+        %(spawnOnce "feh --bg-fill #{shell_escape(wallpaper)}"),
+        %(spawnOnce "#{notifications}"),
+        %(spawnOnce "#{nm_applet}"),
+        (bluetooth_applet ? %(spawnOnce "#{bluetooth_applet}") : nil),
+        %(spawnOnce "#{compositor} --config ~/.config/picom/picom.conf"),
+        (policykit ? %(spawnOnce "#{policykit}") : nil),
+        (power_manager ? %(spawnOnce "#{power_manager}") : nil),
+        %(spawnOnce "#{clipboard}"),
+        (udiskie ? %(spawnOnce "#{udiskie}") : nil),
+        %(spawnOnce "setxkbmap -option caps:escape"),
+        %(spawnOnce "xsetroot -cursor_name left_ptr")
+      ].compact
+
+      brightness_up = if command_for_optional(:brightness)
+                        'brightnessctl set +10%'
+                      else
+                        'true'
+                      end
+
+      brightness_down = if command_for_optional(:brightness)
+                          'brightnessctl set 10%-'
+                        else
+                          'true'
+                        end
+
+      config = <<~HS
+        import XMonad
+        import qualified XMonad.StackSet as W
+        import XMonad.Actions.CycleWS
+        import XMonad.Hooks.DynamicLog
+        import XMonad.Hooks.EwmhDesktops
+        import XMonad.Hooks.ManageDocks
+        import XMonad.Hooks.SetWMName
+        import XMonad.Layout.NoBorders
+        import XMonad.Layout.Spacing
+        import XMonad.Util.EZConfig
+        import XMonad.Util.Run (spawnPipe)
+        import XMonad.Util.SpawnOnce
+        import Graphics.X11.ExtraTypes.XF86
+        import System.Exit
+        import System.IO
+
+        myTerminal = #{terminal.dump}
+        myBrowser = #{browser.dump}
+        myLauncher = #{launcher.dump}
+        myFileManager = #{file_manager.dump}
+        myEditor = #{editor.dump}
+        myPdfViewer = #{pdf_viewer.dump}
+        myCalculator = #{calculator.dump}
+        myScreenshot = #{screenshot.dump}
+        mySessionMenu = #{session_menu.dump}
+        myLocker = #{locker.dump}
+
+        myModMask = mod4Mask
+        myBorderWidth = 2
+        myNormalBorderColor = "#374151"
+        myFocusedBorderColor = "#22c55e"
+
+        myWorkspaces = ["1:web","2:term","3:code","4:files","5:media","6","7","8","9"]
+
+        myLayout =
+          avoidStruts $
+          smartBorders $
+          spacingWithEdge 6 $
+          tiled ||| Mirror tiled ||| Full
+          where
+            tiled = Tall 1 (3/100) (1/2)
+
+        myStartupHook = do
+          setWMName "LG3D"
+        #{startup_lines.map { |line| "  #{line}" }.join("\n")}
+
+        myManageHook =
+          composeAll
+            [ className =? "feh" --> doFloat
+            , className =? "Pavucontrol" --> doFloat
+            , className =? "Blueman-manager" --> doFloat
+            , isDialog --> doFloat
+            ]
+
+        myKeys =
+          [ ("M-<Return>", spawn myTerminal)
+          , ("M-d", spawn myLauncher)
+          , ("M-b", spawn myBrowser)
+          , ("M-f", spawn myFileManager)
+          , ("M-e", spawn myEditor)
+          , ("M-p", spawn myPdfViewer)
+          , ("M-c", spawn myCalculator)
+          , ("M-S-l", spawn myLocker)
+          , ("M-S-e", spawn mySessionMenu)
+          , ("M-S-s", spawn myScreenshot)
+          , ("M-<Tab>", toggleWS)
+          , ("M-S-r", spawn "xmonad --recompile && xmonad --restart")
+          , ("M-S-q", io (exitWith ExitSuccess))
+          , ("M-S-c", kill)
+          , ("M-<Left>", prevWS)
+          , ("M-<Right>", nextWS)
+          , ("M-S-<Left>", shiftToPrev >> prevWS)
+          , ("M-S-<Right>", shiftToNext >> nextWS)
+          , ("M-<Space>", sendMessage NextLayout)
+          , ("M-n", refresh)
+          , ("<Print>", spawn myScreenshot)
+          , ("<XF86AudioRaiseVolume>", spawn "pactl set-sink-volume @DEFAULT_SINK@ +5% || amixer -q sset Master 5%+")
+          , ("<XF86AudioLowerVolume>", spawn "pactl set-sink-volume @DEFAULT_SINK@ -5% || amixer -q sset Master 5%-")
+          , ("<XF86AudioMute>", spawn "pactl set-sink-mute @DEFAULT_SINK@ toggle || amixer -q sset Master toggle")
+          , ("<XF86MonBrightnessUp>", spawn #{brightness_up.dump})
+          , ("<XF86MonBrightnessDown>", spawn #{brightness_down.dump})
+          ]
+
+        main = do
+          xmproc <- spawnPipe "xmobar -x 0 ~/.xmobarrc"
+          xmonad . ewmhFullscreen . ewmh . docks $ def
+            { terminal = myTerminal
+            , modMask = myModMask
+            , borderWidth = myBorderWidth
+            , normalBorderColor = myNormalBorderColor
+            , focusedBorderColor = myFocusedBorderColor
+            , workspaces = myWorkspaces
+            , layoutHook = myLayout
+            , startupHook = myStartupHook
+            , manageHook = manageDocks <+> myManageHook <+> manageHook def
+            , handleEventHook = docksEventHook <+> handleEventHook def
+            , logHook =
+                dynamicLogWithPP
+                  xmobarPP
+                    { ppOutput = hPutStrLn xmproc
+                    , ppCurrent = xmobarColor "#111827" "#22c55e" . wrap " " " "
+                    , ppVisible = xmobarColor "#ffffff" "" . wrap " " " "
+                    , ppHidden = xmobarColor "#d1d5db" "" . wrap " " " "
+                    , ppHiddenNoWindows = xmobarColor "#6b7280" "" . wrap " " " "
+                    , ppTitle = xmobarColor "#93c5fd" "" . shorten 70
+                    , ppSep = "  |  "
+                    }
+            }
+            `additionalKeysP` myKeys
+      HS
+
+      @files.write("#{@user.home}/.xmonad/xmonad.hs", config, mode: 0o644, owner: @user.uid, group: @user.gid)
+    end
+
+    def write_picom_config
+      conf = <<~CONF
+        backend = "xrender";
+        vsync = true;
+        corner-radius = 8;
+        rounded-corners-exclude = [ "window_type = 'dock'", "window_type = 'desktop'" ];
+        shadow = true;
+        shadow-radius = 18;
+        shadow-opacity = 0.18;
+        fading = true;
+        fade-in-step = 0.03;
+        fade-out-step = 0.03;
+        inactive-opacity = 1.0;
+        active-opacity = 1.0;
+        frame-opacity = 1.0;
+        mark-wmwin-focused = true;
+        mark-ovredir-focused = true;
+        detect-rounded-corners = true;
+        detect-client-opacity = true;
+        use-damage = true;
+        blur-method = "none";
+      CONF
+      @files.write("#{@user.home}/.config/picom/picom.conf", conf, mode: 0o644, owner: @user.uid, group: @user.gid)
+    end
+
+    def write_dunst_config
+      conf = <<~CONF
+        [global]
+        monitor = 0
+        follow = mouse
+        width = 360
+        height = 300
+        origin = top-right
+        offset = 18x40
+        progress_bar = true
+        progress_bar_height = 8
+        frame_width = 2
+        gap_size = 8
+        separator_height = 2
+        padding = 12
+        horizontal_padding = 12
+        transparency = 0
+        corner_radius = 10
+        font = Noto Sans 10
+        line_height = 0
+        markup = full
+        format = "<b>%s</b>\\n%b"
+        alignment = left
+        icon_position = left
+        min_icon_size = 24
+        max_icon_size = 48
+        show_age_threshold = 60
+        word_wrap = true
+        sort = yes
+        idle_threshold = 120
+        history_length = 20
+        browser = xdg-open
+        always_run_script = true
+        title = Dunst
+        class = Dunst
+        ignore_newline = no
+        stack_duplicates = true
+        hide_duplicate_count = false
+        frame_color = "#22c55e"
+        separator_color = frame
+        background = "#111827"
+        foreground = "#f9fafb"
+        highlight = "#22c55e"
+        timeout = 8
+
+        [urgency_low]
+        timeout = 4
+
+        [urgency_normal]
+        timeout = 8
+
+        [urgency_critical]
+        background = "#7f1d1d"
+        foreground = "#ffffff"
+        frame_color = "#ef4444"
+        timeout = 0
+      CONF
+      @files.write("#{@user.home}/.config/dunst/dunstrc", conf, mode: 0o644, owner: @user.uid, group: @user.gid)
+    end
+
+    def write_rofi_config
+      conf = <<~CONF
+        configuration {
+          modi: "drun,run,window";
+          show-icons: true;
+          icon-theme: "Papirus";
+          drun-display-format: "{name}";
+          font: "Noto Sans 11";
+          sidebar-mode: true;
+          display-drun: "Apps";
+          display-run: "Run";
+          display-window: "Windows";
+        }
+
+        * {
+          background:     #111827ee;
+          background-alt: #1f2937ff;
+          foreground:     #f9fafbff;
+          selected:       #22c55eff;
+          active:         #93c5fdff;
+          urgent:         #f87171ff;
+          border:         #22c55eff;
+        }
+
+        window {
+          width: 45%;
+          border: 2px;
+          border-color: @border;
+          border-radius: 12px;
+          background-color: @background;
+          padding: 14px;
+        }
+
+        mainbox { spacing: 10px; }
+        inputbar {
+          background-color: @background-alt;
+          border-radius: 10px;
+          padding: 10px;
+        }
+        listview {
+          lines: 10;
+          columns: 1;
+          spacing: 8px;
+          scrollbar: true;
+          padding: 6px 0px;
+        }
+        element {
+          padding: 10px;
+          border-radius: 10px;
+        }
+        element selected {
+          background-color: @selected;
+          text-color: #0b1220ff;
+        }
+      CONF
+      @files.write("#{@user.home}/.config/rofi/config.rasi", conf, mode: 0o644, owner: @user.uid, group: @user.gid)
+    end
+
+    def write_gtk_settings
+      settings = <<~CONF
+        [Settings]
+        gtk-theme-name=Adwaita
+        gtk-icon-theme-name=Papirus
+        gtk-font-name=Noto Sans 10
+        gtk-cursor-theme-name=Breeze
+        gtk-application-prefer-dark-theme=0
+      CONF
+      @files.write("#{@user.home}/.config/gtk-3.0/settings.ini", settings, mode: 0o644, owner: @user.uid, group: @user.gid)
+    end
+
+    def update_xdg_dirs
+      return unless @resolver.package_for(:xdg_utils)
+      run_as_user('xdg-user-dirs-update', allow_failure: true)
+    end
+
+    def compile_xmonad
+      cmd = 'cd ~/.xmonad && xmonad --recompile'
+      if @dry_run
+        @log.dry("would run as #{@user.username}: #{cmd}")
+      else
+        run_as_user('sh', '-lc', cmd)
+        @log.ok('xmonad config compiled successfully')
+      end
+    end
+
+    def run_as_user(*cmd, allow_failure: false)
+      if Process.uid.zero?
+        @shell.run('su', '-', @user.username, '-c', @shell.shelljoin(cmd), allow_failure: allow_failure)
+      else
+        @shell.run(*cmd, allow_failure: allow_failure)
+      end
+    end
+
+    def command_or_fallback(component_name, fallback)
+      @resolver.command_for(component_name) || fallback
+    end
+
+    def command_for_optional(component_name)
+      @resolver.command_for(component_name)
+    end
+
+    def policykit_command
+      candidates = [
+        '/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1',
+        '/usr/libexec/polkit-gnome-authentication-agent-1',
+        'lxqt-policykit-agent',
+        'xfce-polkit',
+        'mate-polkit'
+      ]
+      candidates.find do |candidate|
+        if candidate.start_with?('/')
+          File.executable?(candidate)
+        else
+          @shell.which(candidate)
+        end
+      end
+    end
+
+    def shell_escape(value)
+      Shellwords.escape(value)
+    end
+
+    def finalize
+      @log.step('final validation summary')
+      if @dry_run
+        @log.ok('dry-run validation completed; no changes were made')
+      else
+        @log.ok('provisioning completed')
+        @log.info("target user session can be selected as 'XMonad' from the display manager")
+      end
+    end
+
+    def print_summary
+      puts
+      @log.info('summary')
+      @summary.each { |line| puts "  - #{line}" }
+      puts "  - target user: #{@user.username}"
+      puts "  - display manager: #{@resolver.package_for(:display_manager)}"
+      puts "  - xmonad package: #{@resolver.package_for(:xmonad)}"
+      puts "  - browser: #{@resolver.package_for(:browser)}"
+      puts "  - terminal: #{@resolver.package_for(:terminal)}"
+      puts "  - file manager: #{@resolver.package_for(:file_manager)}"
+      puts "  - launcher: #{@resolver.package_for(:launcher)}"
+      puts "  - bar: #{@resolver.package_for(:xmobar)}"
+      puts "  - notifications: #{@resolver.package_for(:notifications)}"
+      puts "  - compositor: #{@resolver.package_for(:compositor)}"
+      puts
+    end
+  end
+end
+
+def usage!
+  warn <<~USAGE
+    usage:
+      #{$PROGRAM_NAME} --test
+      #{$PROGRAM_NAME} --apply
+      #{$PROGRAM_NAME} --for USER
+      #{$PROGRAM_NAME} --for-testing USER
+  USAGE
+  exit 1
+end
+
+def parse_cli!(argv)
+  case argv
+  when ['--test']
+    { mode: :test, explicit_user: nil }
+  when ['--apply']
+    { mode: :apply, explicit_user: nil }
+  else
+    if argv.length == 2 && argv[0] == '--for'
+      user = argv[1].to_s.strip
+      raise Catmonad::FatalError, 'missing username for --for' if user.empty?
+      return { mode: :apply, explicit_user: user }
+    end
+
+    if argv.length == 2 && argv[0] == '--for-testing'
+      user = argv[1].to_s.strip
+      raise Catmonad::FatalError, 'missing username for --for-testing' if user.empty?
+      return { mode: :test, explicit_user: user }
+    end
+
+    usage!
+  end
+end
+
+begin
+  parsed = parse_cli!(ARGV.dup)
+  Catmonad::Provisioner.new(mode: parsed[:mode], explicit_user: parsed[:explicit_user]).run
+rescue Catmonad::FatalError => e
+  warn "[ERROR] #{e.message}"
+  exit 1
+end
