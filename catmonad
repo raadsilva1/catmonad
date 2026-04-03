@@ -11,7 +11,65 @@ require 'shellwords'
 
 module Catmonad
   APP_NAME = 'catmonad'
-  APP_VERSION = '1.2.0'
+  APP_VERSION = '1.3.0'
+
+  HOW_TO_USE_TEXT = <<~TEXT
+    Catmonad — basic usage guide
+
+    Session
+      - At the login screen, choose the "Catmonad" session.
+      - Catmonad is an XMonad-based X11 desktop profile.
+
+    Main modifier
+      - "Mod" means the Super / Windows key.
+
+    Daily shortcuts
+      - Mod + Enter        : open terminal
+      - Mod + d            : open application launcher
+      - Mod + b            : open web browser
+      - Mod + f            : open file manager
+      - Mod + e            : open text editor
+      - Mod + p            : open PDF viewer
+      - Mod + c            : open calculator
+      - Print              : take screenshot
+      - Mod + Shift + l    : lock screen
+      - Mod + Shift + e    : session menu (lock/logout/suspend/reboot/shutdown)
+
+    Window management
+      - Mod + Shift + c    : close focused window
+      - Mod + Space        : change layout
+      - Mod + n            : refresh layout
+      - Mod + Tab          : jump to previous workspace
+      - Mod + Left         : previous workspace
+      - Mod + Right        : next workspace
+      - Mod + Shift + Left : move focused window to previous workspace
+      - Mod + Shift + Right: move focused window to next workspace
+
+    XMonad control
+      - Mod + Shift + r    : recompile and restart xmonad
+      - Mod + Shift + q    : quit xmonad
+
+    Media keys
+      - Audio Raise        : raise volume
+      - Audio Lower        : lower volume
+      - Audio Mute         : mute/unmute
+      - Brightness Up      : raise brightness (when brightnessctl is available)
+      - Brightness Down    : lower brightness (when brightnessctl is available)
+
+    Workspaces
+      - 1:web
+      - 2:term
+      - 3:code
+      - 4:files
+      - 5:media
+      - 6, 7, 8, 9
+
+    Notes
+      - The bar is xmobar.
+      - The launcher is rofi when available, otherwise dmenu.
+      - Wallpaper, notifications, compositor, network applet and other helpers
+        are started automatically by the generated Catmonad configuration.
+  TEXT
 
   class FatalError < StandardError; end
 
@@ -324,13 +382,18 @@ module Catmonad
     COMPONENTS = [
       Component.new(name: :display_manager, required: true, packages: %w[lightdm sddm xdm], commands: %w[lightdm sddm xdm]),
       Component.new(name: :display_greeter, required: false, packages: %w[lightdm-gtk-greeter slick-greeter], commands: []),
+
       Component.new(name: :xorg_server, required: true, packages: %w[xorg-x11-server xorg-x11], commands: %w[Xorg]),
       Component.new(name: :xinit, required: true, packages: %w[xorg-x11-xinit xinit], commands: %w[startx]),
       Component.new(name: :dbus_x11, required: false, packages: %w[dbus-1-x11], commands: []),
-      Component.new(name: :xmonad, required: true, packages: %w[xmonad], commands: %w[xmonad]),
-      Component.new(name: :xmonad_contrib, required: true, packages: %w[ghc-xmonad-contrib xmonad-contrib], commands: []),
+
+      Component.new(name: :xmonad_runtime, required: true, packages: %w[xmonad], commands: %w[xmonad]),
       Component.new(name: :ghc, required: true, packages: %w[ghc], commands: %w[ghc]),
+      Component.new(name: :xmonad_devel, required: true, packages: %w[ghc-xmonad-devel], commands: []),
+      Component.new(name: :xmonad_contrib_devel, required: true, packages: %w[ghc-xmonad-contrib-devel], commands: []),
+      Component.new(name: :ghc_x11_devel, required: true, packages: %w[ghc-X11-devel ghc-x11-devel], commands: []),
       Component.new(name: :xmobar, required: true, packages: %w[xmobar], commands: %w[xmobar]),
+
       Component.new(name: :terminal, required: true, packages: %w[xfce4-terminal kitty alacritty xterm], commands: %w[xfce4-terminal kitty alacritty xterm]),
       Component.new(name: :launcher, required: true, packages: %w[rofi dmenu], commands: %w[rofi dmenu_run dmenu]),
       Component.new(name: :compositor, required: true, packages: %w[picom compton], commands: %w[picom compton]),
@@ -350,6 +413,7 @@ module Catmonad
       Component.new(name: :video_player, required: true, packages: %w[mpv vlc], commands: %w[mpv vlc]),
       Component.new(name: :audio_player, required: true, packages: %w[audacious vlc], commands: %w[audacious vlc]),
       Component.new(name: :audio_control, required: true, packages: %w[pavucontrol alsa-utils], commands: %w[pavucontrol amixer]),
+      Component.new(name: :audio_cli, required: false, packages: %w[pamixer], commands: %w[pamixer]),
       Component.new(name: :network_manager, required: true, packages: %w[NetworkManager], commands: %w[nmcli]),
       Component.new(name: :network_applet, required: true, packages: %w[NetworkManager-applet NetworkManager-gnome], commands: %w[nm-applet]),
       Component.new(name: :network_editor, required: false, packages: %w[nm-connection-editor], commands: %w[nm-connection-editor]),
@@ -364,11 +428,10 @@ module Catmonad
       Component.new(name: :portal, required: false, packages: %w[xdg-desktop-portal xdg-desktop-portal-gtk], commands: []),
       Component.new(name: :xdg_utils, required: false, packages: %w[xdg-utils xdg-user-dirs], commands: %w[xdg-open xdg-user-dirs-update]),
       Component.new(name: :gvfs, required: false, packages: %w[gvfs-backends gvfs], commands: []),
-      Component.new(name: :udisks, required: false, packages: %w[udisks2 udiskie], commands: %w[udisksctl udiskie]),
+      Component.new(name: :udisks, required: false, packages: %w[udiskie udisks2], commands: %w[udiskie udisksctl]),
       Component.new(name: :unarchivers, required: false, packages: %w[p7zip unzip unrar], commands: %w[7z unzip unrar]),
       Component.new(name: :theme_basics, required: false, packages: %w[gtk3-tools], commands: %w[gtk-launch]),
-      Component.new(name: :brightness, required: false, packages: %w[brightnessctl], commands: %w[brightnessctl]),
-      Component.new(name: :audio_cli, required: false, packages: %w[pamixer], commands: %w[pamixer])
+      Component.new(name: :brightness, required: false, packages: %w[brightnessctl], commands: %w[brightnessctl])
     ].freeze
 
     attr_reader :resolutions
@@ -416,13 +479,13 @@ module Catmonad
       component.packages.each do |pkg|
         next unless package_available?(pkg)
         installed = installed?(pkg)
-        cmd = detect_command(component.commands) || component.commands.first
+        cmd = detect_command(component.commands) || default_command(component.commands)
         @log.info("resolved #{component.name} -> #{pkg}#{installed ? ' (installed)' : ''}")
         return Resolution.new(component: component, package: pkg, command: cmd, installed: installed)
       end
 
       @log.warn("no package candidate resolved for #{component.name}") if component.required
-      Resolution.new(component: component, package: nil, command: component.commands.first, installed: false)
+      Resolution.new(component: component, package: nil, command: default_command(component.commands), installed: false)
     end
 
     def detect_command(candidates)
@@ -435,6 +498,10 @@ module Catmonad
         end
       end
       nil
+    end
+
+    def default_command(candidates)
+      candidates.find { |c| !c.start_with?('/') } || candidates.first
     end
 
     def package_available?(package)
@@ -909,6 +976,7 @@ module Catmonad
         import XMonad.Hooks.DynamicLog
         import XMonad.Hooks.EwmhDesktops
         import XMonad.Hooks.ManageDocks
+        import XMonad.Hooks.ManageHelpers (isDialog)
         import XMonad.Hooks.SetWMName
         import XMonad.Layout.NoBorders
         import XMonad.Layout.Spacing
@@ -998,7 +1066,6 @@ module Catmonad
             , layoutHook = myLayout
             , startupHook = myStartupHook
             , manageHook = manageDocks <+> myManageHook <+> manageHook def
-            , handleEventHook = docksEventHook <+> handleEventHook def
             , logHook =
                 dynamicLogWithPP
                   xmobarPP
@@ -1020,11 +1087,9 @@ module Catmonad
     def resolved_udiskie_command
       pkg = @resolver.package_for(:udisks)
       cmd = command_for_optional(:udisks)
-      if pkg == 'udiskie' || File.basename(cmd.to_s) == 'udiskie'
-        'udiskie -t'
-      else
-        nil
-      end
+      return 'udiskie -t' if pkg == 'udiskie'
+      return 'udiskie -t' if File.basename(cmd.to_s) == 'udiskie'
+      nil
     end
 
     def write_picom_config
@@ -1253,8 +1318,10 @@ module Catmonad
       @summary.each { |line| puts "  - #{line}" }
       puts "  - target user: #{@user.username}"
       puts "  - display manager: #{@resolver.package_for(:display_manager)}"
-      puts "  - xmonad package: #{@resolver.package_for(:xmonad)}"
-      puts "  - xmonad-contrib package: #{@resolver.package_for(:xmonad_contrib)}"
+      puts "  - xmonad runtime package: #{@resolver.package_for(:xmonad_runtime)}"
+      puts "  - xmonad devel package: #{@resolver.package_for(:xmonad_devel)}"
+      puts "  - xmonad-contrib devel package: #{@resolver.package_for(:xmonad_contrib_devel)}"
+      puts "  - ghc X11 devel package: #{@resolver.package_for(:ghc_x11_devel)}"
       puts "  - browser: #{@resolver.package_for(:browser)}"
       puts "  - terminal: #{@resolver.package_for(:terminal)}"
       puts "  - file manager: #{@resolver.package_for(:file_manager)}"
@@ -1274,6 +1341,7 @@ def usage!
       #{$PROGRAM_NAME} --apply
       #{$PROGRAM_NAME} --for USER
       #{$PROGRAM_NAME} --for-testing USER
+      #{$PROGRAM_NAME} --how-to-use
   USAGE
   exit 1
 end
@@ -1281,20 +1349,22 @@ end
 def parse_cli!(argv)
   case argv
   when ['--test']
-    { mode: :test, explicit_user: nil }
+    { mode: :test, explicit_user: nil, help: false }
   when ['--apply']
-    { mode: :apply, explicit_user: nil }
+    { mode: :apply, explicit_user: nil, help: false }
+  when ['--how-to-use']
+    { mode: nil, explicit_user: nil, help: true }
   else
     if argv.length == 2 && argv[0] == '--for'
       user = argv[1].to_s.strip
       raise Catmonad::FatalError, 'missing username for --for' if user.empty?
-      return { mode: :apply, explicit_user: user }
+      return { mode: :apply, explicit_user: user, help: false }
     end
 
     if argv.length == 2 && argv[0] == '--for-testing'
       user = argv[1].to_s.strip
       raise Catmonad::FatalError, 'missing username for --for-testing' if user.empty?
-      return { mode: :test, explicit_user: user }
+      return { mode: :test, explicit_user: user, help: false }
     end
 
     usage!
@@ -1303,6 +1373,12 @@ end
 
 begin
   parsed = parse_cli!(ARGV.dup)
+
+  if parsed[:help]
+    puts Catmonad::HOW_TO_USE_TEXT
+    exit 0
+  end
+
   Catmonad::Provisioner.new(
     mode: parsed[:mode],
     explicit_user: parsed[:explicit_user]
