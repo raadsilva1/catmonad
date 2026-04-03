@@ -11,7 +11,7 @@ require 'shellwords'
 
 module Catmonad
   APP_NAME = 'catmonad'
-  APP_VERSION = '1.1.0'
+  APP_VERSION = '1.2.0'
 
   class FatalError < StandardError; end
 
@@ -34,13 +34,32 @@ module Catmonad
     def ok(msg)    = puts "[#{timestamp}] [#{LEVELS[:ok]}] #{msg}"
     def dry(msg)   = puts "[#{timestamp}] [#{LEVELS[:dry]}] #{msg}"
 
-    def step(msg)
+    def section(msg)
       puts
       info(msg)
     end
 
+    private
+
     def timestamp
       Time.now.strftime('%Y-%m-%d %H:%M:%S')
+    end
+  end
+
+  class ProgressTracker
+    def initialize(log:, total:)
+      @log = log
+      @total = total
+      @current = 0
+    end
+
+    def step(label)
+      @current += 1
+      percent = ((@current.to_f / @total) * 100).round
+      @log.section("[#{@current}/#{@total}] #{percent}% #{label}")
+      result = yield
+      @log.ok("completed: #{label}")
+      result
     end
   end
 
@@ -84,10 +103,11 @@ module Catmonad
     end
 
     def which(name)
-      ENV.fetch('PATH', '').split(File::PATH_SEPARATOR).find do |dir|
+      ENV.fetch('PATH', '').split(File::PATH_SEPARATOR).each do |dir|
         candidate = File.join(dir, name)
-        File.file?(candidate) && File.executable?(candidate)
+        return candidate if File.file?(candidate) && File.executable?(candidate)
       end
+      nil
     end
 
     def shelljoin(cmd)
@@ -118,7 +138,7 @@ module Catmonad
         end
 
         if !Process.uid.zero? && Process.uid != pw.uid && dry_run
-          log.warn("simulating for user #{explicit_user} without root; filesystem ownership and access are only planned")
+          log.warn("simulating for user #{explicit_user} without root; ownership and access changes are planned only")
         end
 
         return from_passwd(pw, log, explicit: true)
@@ -219,7 +239,7 @@ module Catmonad
       dir = File.dirname(path)
       mkdir_p(dir, owner: owner, group: group)
 
-      existing = File.exist?(path) ? File.read(path, mode: 'rb') : nil
+      existing = File.exist?(path) ? File.binread(path) : nil
       if existing == content
         @log.info("file already up to date: #{path}")
         set_owner_mode(path, mode: mode, owner: owner, group: group) if File.exist?(path)
@@ -233,8 +253,9 @@ module Catmonad
         return :planned
       end
 
-      tmp = Tempfile.new(File.basename(path), dir, mode: File::RDWR | File::CREAT, encoding: 'UTF-8')
+      tmp = Tempfile.new([File.basename(path), '.tmp'], dir)
       begin
+        tmp.binmode
         tmp.write(content)
         tmp.flush
         tmp.fsync
@@ -301,13 +322,13 @@ module Catmonad
     Resolution = Struct.new(:component, :package, :command, :installed, keyword_init: true)
 
     COMPONENTS = [
-      Component.new(name: :display_manager, required: true, packages: %w[lightdm xdm sddm], commands: %w[lightdm xdm sddm]),
+      Component.new(name: :display_manager, required: true, packages: %w[lightdm sddm xdm], commands: %w[lightdm sddm xdm]),
       Component.new(name: :display_greeter, required: false, packages: %w[lightdm-gtk-greeter slick-greeter], commands: []),
       Component.new(name: :xorg_server, required: true, packages: %w[xorg-x11-server xorg-x11], commands: %w[Xorg]),
       Component.new(name: :xinit, required: true, packages: %w[xorg-x11-xinit xinit], commands: %w[startx]),
       Component.new(name: :dbus_x11, required: false, packages: %w[dbus-1-x11], commands: []),
       Component.new(name: :xmonad, required: true, packages: %w[xmonad], commands: %w[xmonad]),
-      Component.new(name: :xmonad_contrib, required: false, packages: %w[ghc-xmonad-contrib xmonad-contrib], commands: []),
+      Component.new(name: :xmonad_contrib, required: true, packages: %w[ghc-xmonad-contrib xmonad-contrib], commands: []),
       Component.new(name: :ghc, required: true, packages: %w[ghc], commands: %w[ghc]),
       Component.new(name: :xmobar, required: true, packages: %w[xmobar], commands: %w[xmobar]),
       Component.new(name: :terminal, required: true, packages: %w[xfce4-terminal kitty alacritty xterm], commands: %w[xfce4-terminal kitty alacritty xterm]),
@@ -363,11 +384,13 @@ module Catmonad
       COMPONENTS.each do |component|
         @resolutions[component.name] = resolve(component)
       end
+
       missing = @resolutions.values.select { |r| r.component.required && r.package.nil? }
       unless missing.empty?
         names = missing.map { |r| r.component.name }.join(', ')
         raise FatalError, "required package groups could not be resolved from available openSUSE packages: #{names}"
       end
+
       @resolutions
     end
 
@@ -393,11 +416,11 @@ module Catmonad
       component.packages.each do |pkg|
         next unless package_available?(pkg)
         installed = installed?(pkg)
-        cmd = detect_command(component.commands)
-        cmd ||= component.commands.first
+        cmd = detect_command(component.commands) || component.commands.first
         @log.info("resolved #{component.name} -> #{pkg}#{installed ? ' (installed)' : ''}")
         return Resolution.new(component: component, package: pkg, command: cmd, installed: installed)
       end
+
       @log.warn("no package candidate resolved for #{component.name}") if component.required
       Resolution.new(component: component, package: nil, command: component.commands.first, installed: false)
     end
@@ -417,14 +440,18 @@ module Catmonad
     def package_available?(package)
       return @cache[package] if @cache.key?(package)
 
-      xml = @shell.capture('zypper', '--non-interactive', '--xmlout', 'search', '--type', 'package', '--match-exact', package, allow_failure: true)
+      xml = @shell.capture(
+        'zypper', '--non-interactive', '--xmlout', 'search',
+        '--type', 'package', '--match-exact', package,
+        allow_failure: true
+      )
+
       available = false
       if xml.success?
         begin
           doc = REXML::Document.new(xml.stdout)
           REXML::XPath.each(doc, '//solvable') do |node|
-            name = node.attributes['name']
-            if name == package
+            if node.attributes['name'] == package
               available = true
               break
             end
@@ -440,6 +467,7 @@ module Catmonad
 
   class Provisioner
     REQUIRED_COMMANDS = %w[ruby zypper rpm systemctl loginctl].freeze
+    TOTAL_PROGRESS_STEPS = 8
 
     def initialize(mode:, explicit_user: nil)
       @dry_run = (mode == :test)
@@ -449,23 +477,53 @@ module Catmonad
       @shell = Shell.new(log: @log, dry_run: @dry_run)
       @files = Files.new(log: @log, dry_run: @dry_run)
       @resolver = PackageResolver.new(shell: @shell, log: @log)
+      @progress = ProgressTracker.new(log: @log, total: TOTAL_PROGRESS_STEPS)
       @summary = []
     end
 
     def run
-      @log.step("#{APP_NAME} #{APP_VERSION} starting in #{@mode.to_s.upcase} mode")
-      validate_arguments_environment
-      detect_os
-      check_privileges
-      check_required_commands
-      @user = UserContext.detect(shell: @shell, log: @log, explicit_user: @explicit_user, dry_run: @dry_run)
-      refresh_repos
-      @resolver.resolve_all!
-      install_packages
-      configure_system
-      configure_user
-      finalize
-      print_summary
+      @log.section("#{APP_NAME} #{APP_VERSION} starting in #{@mode.to_s.upcase} mode")
+
+      @progress.step('validating operating system and privileges') do
+        validate_arguments_environment
+        detect_os
+        check_privileges
+        check_required_commands
+      end
+
+      @progress.step('detecting target user context') do
+        @user = UserContext.detect(
+          shell: @shell,
+          log: @log,
+          explicit_user: @explicit_user,
+          dry_run: @dry_run
+        )
+      end
+
+      @progress.step('refreshing package metadata') do
+        refresh_repos
+      end
+
+      @progress.step('resolving openSUSE package set') do
+        @resolver.resolve_all!
+      end
+
+      @progress.step('installing missing packages') do
+        install_packages
+      end
+
+      @progress.step('configuring display manager and system services') do
+        configure_system
+      end
+
+      @progress.step("writing user desktop configuration for #{@user.username}") do
+        configure_user
+      end
+
+      @progress.step('final validation and summary') do
+        finalize
+        print_summary
+      end
     rescue FatalError => e
       @log.error(e.message)
       exit 1
@@ -486,11 +544,13 @@ module Catmonad
     end
 
     def detect_os
-      @log.step('validating operating system')
       os_release = File.read('/etc/os-release')
       fields = parse_os_release(os_release)
 
-      unless fields['ID'] == 'opensuse-tumbleweed' || fields['ID'] == 'opensuse-leap' || fields['ID_LIKE'].to_s.downcase.include?('suse') || fields['NAME'].to_s.downcase.include?('opensuse')
+      unless fields['ID'] == 'opensuse-tumbleweed' ||
+             fields['ID'] == 'opensuse-leap' ||
+             fields['ID_LIKE'].to_s.downcase.include?('suse') ||
+             fields['NAME'].to_s.downcase.include?('opensuse')
         raise FatalError, 'unsupported system: this script targets openSUSE only'
       end
 
@@ -512,12 +572,11 @@ module Catmonad
     end
 
     def check_privileges
-      @log.step('validating privileges')
       if @dry_run
         if Process.uid.zero?
           @log.ok('running dry-run as root')
         else
-          @log.warn('running dry-run without root; simulation will still work, but write operations and some service/package actions are only planned')
+          @log.warn('running dry-run without root; system changes are simulated only')
         end
       else
         raise FatalError, '--apply and --for USER require root privileges for system changes' unless Process.uid.zero?
@@ -526,24 +585,17 @@ module Catmonad
     end
 
     def check_required_commands
-      @log.step('checking required system tools')
       missing = REQUIRED_COMMANDS.reject { |cmd| @shell.which(cmd) }
       raise FatalError, "missing required commands: #{missing.join(', ')}" unless missing.empty?
       @log.ok('base system tools present')
     end
 
     def refresh_repos
-      @log.step('refreshing package repositories')
-      if @dry_run
-        @log.dry('would run: zypper --non-interactive refresh')
-      else
-        @shell.run('zypper', '--non-interactive', 'refresh')
-        @log.ok('repositories refreshed')
-      end
+      @shell.apply('zypper', '--non-interactive', 'refresh')
+      @log.ok('repositories refreshed or planned')
     end
 
     def install_packages
-      @log.step('resolving and installing package set')
       pkgs = @resolver.packages_to_install
       raise FatalError, 'no packages resolved; aborting' if pkgs.empty?
 
@@ -561,23 +613,18 @@ module Catmonad
         return
       end
 
-      if @dry_run
-        @log.dry("would install: #{missing.join(', ')}")
-      else
-        @shell.run('zypper', '--non-interactive', 'install', '--auto-agree-with-licenses', *missing)
-        @log.ok('package installation completed')
-      end
+      @shell.apply('zypper', '--non-interactive', 'install', '--auto-agree-with-licenses', *missing)
+      @log.ok('package installation completed or planned')
     end
 
     def configure_system
-      @log.step('configuring system integration')
-      configure_display_manager
-      configure_xsession_entry
+      configure_display_manager_sysconfig
+      configure_session_entry
       configure_graphical_target
       configure_services
     end
 
-    def configure_display_manager
+    def configure_display_manager_sysconfig
       dm = @resolver.package_for(:display_manager)
       raise FatalError, 'no display manager could be resolved' unless dm
 
@@ -590,7 +637,7 @@ module Catmonad
       greeter = @resolver.package_for(:display_greeter)
       conf = <<~CONF
         [Seat:*]
-        user-session=xmonad
+        user-session=catmonad
         greeter-session=#{greeter == 'slick-greeter' ? 'slick-greeter' : 'lightdm-gtk-greeter'}
       CONF
       @files.write('/etc/lightdm/lightdm.conf.d/50-catmonad.conf', conf, mode: 0o644)
@@ -610,33 +657,60 @@ module Catmonad
       end
     end
 
-    def configure_xsession_entry
+    def configure_session_entry
       desktop = <<~DESKTOP
         [Desktop Entry]
         Version=1.0
-        Name=XMonad
-        Comment=XMonad on X11
+        Name=Catmonad
+        Comment=Catmonad (XMonad on X11)
         Exec=xmonad
         TryExec=xmonad
         Type=Application
-        DesktopNames=XMonad
-        X-LightDM-DesktopName=XMonad
+        DesktopNames=Catmonad
+        X-LightDM-DesktopName=Catmonad
       DESKTOP
-      @files.write('/usr/share/xsessions/xmonad.desktop', desktop, mode: 0o644)
+      @files.write('/usr/share/xsessions/catmonad.desktop', desktop, mode: 0o644)
     end
 
     def configure_graphical_target
-      if @dry_run
-        @log.dry('would set default target to graphical.target')
-      else
-        @shell.run('systemctl', 'set-default', 'graphical.target')
-      end
+      @shell.apply('systemctl', 'set-default', 'graphical.target')
     end
 
     def configure_services
       enable_and_maybe_start('NetworkManager.service')
-      enable_and_maybe_start('bluetooth.service', optional: true) if @resolver.package_for(:bluetooth)
-      enable_and_maybe_start('display-manager.service')
+
+      if @resolver.package_for(:bluetooth)
+        enable_and_maybe_start('bluetooth.service', optional: true)
+      end
+
+      configure_display_manager_service
+    end
+
+    def configure_display_manager_service
+      dm = @resolver.package_for(:display_manager)
+      raise FatalError, 'no display manager could be resolved' unless dm
+
+      unit = "#{dm}.service"
+
+      if @dry_run
+        @log.dry("would run: systemctl enable --force #{unit}")
+        if ENV['SSH_CONNECTION'] || ENV['SSH_TTY']
+          @log.dry("would not start #{unit} automatically because the session appears to be SSH")
+        else
+          @log.dry("would run: systemctl start #{unit}")
+        end
+        return
+      end
+
+      @shell.run('systemctl', 'enable', '--force', unit)
+
+      if ENV['SSH_CONNECTION'] || ENV['SSH_TTY']
+        @log.warn('running over SSH; display manager was enabled but not started automatically')
+      else
+        @shell.run('systemctl', 'start', unit)
+      end
+
+      @log.ok("display manager configured: #{unit}")
     end
 
     def enable_and_maybe_start(service, optional: false)
@@ -653,17 +727,11 @@ module Catmonad
         return
       end
 
-      if service == 'display-manager.service' && (ENV['SSH_CONNECTION'] || ENV['SSH_TTY'])
-        @log.warn('running over SSH; display manager was enabled but not started automatically')
-        return
-      end
-
       @shell.run('systemctl', 'start', service, allow_failure: optional)
       @log.ok("service handled: #{service}")
     end
 
     def configure_user
-      @log.step("configuring desktop files for #{@user.username}")
       prepare_user_directories
       write_wallpaper
       write_user_helpers
@@ -800,22 +868,14 @@ module Catmonad
     def write_xmonad_config
       terminal = command_or_fallback(:terminal, 'xterm')
       browser = command_or_fallback(:browser, 'firefox')
-      launcher = if @resolver.package_for(:launcher) == 'rofi'
-                   'rofi -show drun'
-                 else
-                   'dmenu_run'
-                 end
+      launcher = @resolver.package_for(:launcher) == 'rofi' ? 'rofi -show drun' : 'dmenu_run'
       file_manager = command_or_fallback(:file_manager, 'thunar')
       editor = command_or_fallback(:editor, 'mousepad')
       pdf_viewer = command_or_fallback(:pdf_viewer, 'evince')
       calculator = command_or_fallback(:calculator, 'galculator')
       screenshot = "#{@user.home}/.local/bin/catmonad-screenshot"
       session_menu = "#{@user.home}/.local/bin/catmonad-session-menu"
-      locker = if @resolver.package_for(:locker) == 'light-locker'
-                 'light-locker-command -l'
-               else
-                 'i3lock -c 101820'
-               end
+      locker = @resolver.package_for(:locker) == 'light-locker' ? 'light-locker-command -l' : 'i3lock -c 101820'
       policykit = policykit_command
       nm_applet = command_or_fallback(:network_applet, 'nm-applet')
       bluetooth_applet = command_or_fallback(:bluetooth_applet, 'blueman-applet')
@@ -824,7 +884,7 @@ module Catmonad
       power_manager = command_for_optional(:power_manager)
       clipboard = command_or_fallback(:clipboard, 'copyq')
       notifications = command_or_fallback(:notifications, 'dunst')
-      udiskie = command_for_optional(:udisks) == 'udiskie' || command_or_fallback(:udisks, 'udiskie') == 'udiskie' ? 'udiskie -t' : nil
+      udiskie = resolved_udiskie_command
 
       startup_lines = [
         %(spawnOnce "feh --bg-fill #{shell_escape(wallpaper)}"),
@@ -840,21 +900,11 @@ module Catmonad
         %(spawnOnce "xsetroot -cursor_name left_ptr")
       ].compact
 
-      brightness_up = if command_for_optional(:brightness)
-                        'brightnessctl set +10%'
-                      else
-                        'true'
-                      end
-
-      brightness_down = if command_for_optional(:brightness)
-                          'brightnessctl set 10%-'
-                        else
-                          'true'
-                        end
+      brightness_up = command_for_optional(:brightness) ? 'brightnessctl set +10%' : 'true'
+      brightness_down = command_for_optional(:brightness) ? 'brightnessctl set 10%-' : 'true'
 
       config = <<~HS
         import XMonad
-        import qualified XMonad.StackSet as W
         import XMonad.Actions.CycleWS
         import XMonad.Hooks.DynamicLog
         import XMonad.Hooks.EwmhDesktops
@@ -965,6 +1015,16 @@ module Catmonad
       HS
 
       @files.write("#{@user.home}/.xmonad/xmonad.hs", config, mode: 0o644, owner: @user.uid, group: @user.gid)
+    end
+
+    def resolved_udiskie_command
+      pkg = @resolver.package_for(:udisks)
+      cmd = command_for_optional(:udisks)
+      if pkg == 'udiskie' || File.basename(cmd.to_s) == 'udiskie'
+        'udiskie -t'
+      else
+        nil
+      end
     end
 
     def write_picom_config
@@ -1124,7 +1184,11 @@ module Catmonad
 
     def update_xdg_dirs
       return unless @resolver.package_for(:xdg_utils)
-      run_as_user('xdg-user-dirs-update', allow_failure: true)
+      if @dry_run
+        @log.dry("would run as #{@user.username}: xdg-user-dirs-update")
+      else
+        run_as_user('xdg-user-dirs-update', allow_failure: true)
+      end
     end
 
     def compile_xmonad
@@ -1175,12 +1239,11 @@ module Catmonad
     end
 
     def finalize
-      @log.step('final validation summary')
       if @dry_run
         @log.ok('dry-run validation completed; no changes were made')
       else
         @log.ok('provisioning completed')
-        @log.info("target user session can be selected as 'XMonad' from the display manager")
+        @log.info("target user session can be selected as 'Catmonad' from the display manager")
       end
     end
 
@@ -1191,6 +1254,7 @@ module Catmonad
       puts "  - target user: #{@user.username}"
       puts "  - display manager: #{@resolver.package_for(:display_manager)}"
       puts "  - xmonad package: #{@resolver.package_for(:xmonad)}"
+      puts "  - xmonad-contrib package: #{@resolver.package_for(:xmonad_contrib)}"
       puts "  - browser: #{@resolver.package_for(:browser)}"
       puts "  - terminal: #{@resolver.package_for(:terminal)}"
       puts "  - file manager: #{@resolver.package_for(:file_manager)}"
@@ -1239,7 +1303,10 @@ end
 
 begin
   parsed = parse_cli!(ARGV.dup)
-  Catmonad::Provisioner.new(mode: parsed[:mode], explicit_user: parsed[:explicit_user]).run
+  Catmonad::Provisioner.new(
+    mode: parsed[:mode],
+    explicit_user: parsed[:explicit_user]
+  ).run
 rescue Catmonad::FatalError => e
   warn "[ERROR] #{e.message}"
   exit 1
