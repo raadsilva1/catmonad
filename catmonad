@@ -11,7 +11,7 @@ require 'shellwords'
 
 module Catmonad
   APP_NAME = 'catmonad'
-  APP_VERSION = '1.3.0'
+  APP_VERSION = '1.4.0'
 
   HOW_TO_USE_TEXT = <<~TEXT
     Catmonad — basic usage guide
@@ -67,6 +67,7 @@ module Catmonad
     Notes
       - The bar is xmobar.
       - The launcher is rofi when available, otherwise dmenu.
+      - The bar shows the current session username on the left.
       - Wallpaper, notifications, compositor, network applet and other helpers
         are started automatically by the generated Catmonad configuration.
   TEXT
@@ -755,7 +756,7 @@ module Catmonad
 
     def configure_display_manager_service
       dm = @resolver.package_for(:display_manager)
-      raise FatalError, 'no display manager could be resolved' unless dm
+      raise FatalError, 'no display manager could not be resolved' unless dm
 
       unit = "#{dm}.service"
 
@@ -920,13 +921,13 @@ module Catmonad
           persistent = True,
           iconRoot = ".",
           commands =
-            [ Run UnsafeStdinReader
-            , Run Date "%a %d %b  %H:%M" "date" 10
+            [ Run Date "%a %d %b  %H:%M" "date" 10
             , Run Com "sh" ["-c", "pamixer --get-volume-human 2>/dev/null || pactl get-sink-volume @DEFAULT_SINK@ | head -n1 | awk '{print $5}' || echo n/a"] "vol" 20
+            , Run Com "sh" ["-c", "printf '%s' \"$USER\""] "user" 36000
             ],
           sepChar = "%",
           alignSep = "}{",
-          template = " %StdinReader% }{ Vol: %vol%  |  %date% "
+          template = " %user% }{ Vol: %vol%  |  %date% "
         }
       CFG
       @files.write("#{@user.home}/.xmobarrc", xmobar, mode: 0o644, owner: @user.uid, group: @user.gid)
@@ -973,7 +974,6 @@ module Catmonad
       config = <<~HS
         import XMonad
         import XMonad.Actions.CycleWS
-        import XMonad.Hooks.DynamicLog
         import XMonad.Hooks.EwmhDesktops
         import XMonad.Hooks.ManageDocks
         import XMonad.Hooks.ManageHelpers (isDialog)
@@ -981,11 +981,9 @@ module Catmonad
         import XMonad.Layout.NoBorders
         import XMonad.Layout.Spacing
         import XMonad.Util.EZConfig
-        import XMonad.Util.Run (spawnPipe)
         import XMonad.Util.SpawnOnce
         import Graphics.X11.ExtraTypes.XF86
         import System.Exit
-        import System.IO
 
         myTerminal = #{terminal.dump}
         myBrowser = #{browser.dump}
@@ -1015,6 +1013,8 @@ module Catmonad
 
         myStartupHook = do
           setWMName "LG3D"
+          spawnOnce "pkill xmobar >/dev/null 2>&1 || true"
+          spawnOnce "xmobar -x 0 ~/.xmobarrc"
         #{startup_lines.map { |line| "  #{line}" }.join("\n")}
 
         myManageHook =
@@ -1037,7 +1037,7 @@ module Catmonad
           , ("M-S-e", spawn mySessionMenu)
           , ("M-S-s", spawn myScreenshot)
           , ("M-<Tab>", toggleWS)
-          , ("M-S-r", spawn "xmonad --recompile && xmonad --restart")
+          , ("M-S-r", spawn "xmonad --recompile && pkill xmobar >/dev/null 2>&1 || true && xmonad --restart")
           , ("M-S-q", io (exitWith ExitSuccess))
           , ("M-S-c", kill)
           , ("M-<Left>", prevWS)
@@ -1054,8 +1054,7 @@ module Catmonad
           , ("<XF86MonBrightnessDown>", spawn #{brightness_down.dump})
           ]
 
-        main = do
-          xmproc <- spawnPipe "xmobar -x 0 ~/.xmobarrc"
+        main =
           xmonad . ewmhFullscreen . ewmh . docks $ def
             { terminal = myTerminal
             , modMask = myModMask
@@ -1066,17 +1065,6 @@ module Catmonad
             , layoutHook = myLayout
             , startupHook = myStartupHook
             , manageHook = manageDocks <+> myManageHook <+> manageHook def
-            , logHook =
-                dynamicLogWithPP
-                  xmobarPP
-                    { ppOutput = hPutStrLn xmproc
-                    , ppCurrent = xmobarColor "#111827" "#22c55e" . wrap " " " "
-                    , ppVisible = xmobarColor "#ffffff" "" . wrap " " " "
-                    , ppHidden = xmobarColor "#d1d5db" "" . wrap " " " "
-                    , ppHiddenNoWindows = xmobarColor "#6b7280" "" . wrap " " " "
-                    , ppTitle = xmobarColor "#93c5fd" "" . shorten 70
-                    , ppSep = "  |  "
-                    }
             }
             `additionalKeysP` myKeys
       HS
