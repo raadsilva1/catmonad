@@ -11,7 +11,7 @@ require 'shellwords'
 
 module Catmonad
   APP_NAME = 'catmonad'
-  APP_VERSION = '1.4.0'
+  APP_VERSION = '1.5.0'
 
   HOW_TO_USE_TEXT = <<~TEXT
     Catmonad — basic usage guide
@@ -70,6 +70,8 @@ module Catmonad
       - The bar shows the current session username on the left.
       - Wallpaper, notifications, compositor, network applet and other helpers
         are started automatically by the generated Catmonad configuration.
+      - Optional CLI flag --aix-look-like switches the generated desktop to a
+        1990s IBM AIX / CDE-inspired visual profile.
   TEXT
 
   class FatalError < StandardError; end
@@ -396,6 +398,7 @@ module Catmonad
       Component.new(name: :xmobar, required: true, packages: %w[xmobar], commands: %w[xmobar]),
 
       Component.new(name: :terminal, required: true, packages: %w[xfce4-terminal kitty alacritty xterm], commands: %w[xfce4-terminal kitty alacritty xterm]),
+      Component.new(name: :retro_terminal, required: false, packages: %w[xterm], commands: %w[xterm]),
       Component.new(name: :launcher, required: true, packages: %w[rofi dmenu], commands: %w[rofi dmenu_run dmenu]),
       Component.new(name: :compositor, required: true, packages: %w[picom compton], commands: %w[picom compton]),
       Component.new(name: :wallpaper, required: true, packages: %w[feh], commands: %w[feh]),
@@ -432,7 +435,8 @@ module Catmonad
       Component.new(name: :udisks, required: false, packages: %w[udiskie udisks2], commands: %w[udiskie udisksctl]),
       Component.new(name: :unarchivers, required: false, packages: %w[p7zip unzip unrar], commands: %w[7z unzip unrar]),
       Component.new(name: :theme_basics, required: false, packages: %w[gtk3-tools], commands: %w[gtk-launch]),
-      Component.new(name: :brightness, required: false, packages: %w[brightnessctl], commands: %w[brightnessctl])
+      Component.new(name: :brightness, required: false, packages: %w[brightnessctl], commands: %w[brightnessctl]),
+      Component.new(name: :xrdb, required: false, packages: %w[xrdb xorg-x11], commands: %w[xrdb])
     ].freeze
 
     attr_reader :resolutions
@@ -537,10 +541,11 @@ module Catmonad
     REQUIRED_COMMANDS = %w[ruby zypper rpm systemctl loginctl].freeze
     TOTAL_PROGRESS_STEPS = 8
 
-    def initialize(mode:, explicit_user: nil)
+    def initialize(mode:, explicit_user: nil, aix_look_like: false)
       @dry_run = (mode == :test)
       @mode = mode
       @explicit_user = explicit_user
+      @aix_look_like = aix_look_like
       @log = Log.new(dry_run: @dry_run)
       @shell = Shell.new(log: @log, dry_run: @dry_run)
       @files = Files.new(log: @log, dry_run: @dry_run)
@@ -609,6 +614,7 @@ module Catmonad
     def validate_arguments_environment
       @summary << "mode: #{@mode}"
       @summary << "explicit target user: #{@explicit_user}" if @explicit_user
+      @summary << "aix-look-like: #{@aix_look_like ? 'enabled' : 'disabled'}"
     end
 
     def detect_os
@@ -664,7 +670,15 @@ module Catmonad
     end
 
     def install_packages
-      pkgs = @resolver.packages_to_install
+      pkgs = @resolver.packages_to_install.dup
+      if @aix_look_like
+        %i[retro_terminal xrdb].each do |component|
+          pkg = @resolver.package_for(component)
+          pkgs << pkg if pkg
+        end
+      end
+      pkgs.uniq!
+
       raise FatalError, 'no packages resolved; aborting' if pkgs.empty?
 
       missing = pkgs.reject { |pkg| @resolver.installed?(pkg) }
@@ -711,16 +725,34 @@ module Catmonad
       @files.write('/etc/lightdm/lightdm.conf.d/50-catmonad.conf', conf, mode: 0o644)
 
       if greeter == 'lightdm-gtk-greeter'
-        greeter_conf = <<~CONF
-          [greeter]
-          theme-name=Adwaita
-          icon-theme-name=Papirus
-          cursor-theme-name=Breeze
-          font-name=Noto Sans 10
-          background=#0b1320
-          indicators=~host;~spacer;~clock;~spacer;~language;~session;~a11y;~power
-          clock-format=%A, %d %B %Y  %H:%M
-        CONF
+        greeter_conf =
+          if @aix_look_like
+            <<~CONF
+              [greeter]
+              theme-name=Adwaita
+              icon-theme-name=Adwaita
+              cursor-theme-name=Adwaita
+              font-name=DejaVu Sans Mono 10
+              background=#7d8791
+              indicators=~host;~spacer;~clock;~spacer;~session;~power
+              clock-format=%a, %d %b %Y  %H:%M
+              xft-antialias=true
+              xft-dpi=96
+              xft-hintstyle=hintfull
+              xft-rgba=none
+            CONF
+          else
+            <<~CONF
+              [greeter]
+              theme-name=Adwaita
+              icon-theme-name=Papirus
+              cursor-theme-name=Breeze
+              font-name=Noto Sans 10
+              background=#0b1320
+              indicators=~host;~spacer;~clock;~spacer;~language;~session;~a11y;~power
+              clock-format=%A, %d %B %Y  %H:%M
+            CONF
+          end
         @files.write('/etc/lightdm/lightdm-gtk-greeter.conf.d/50-catmonad.conf', greeter_conf, mode: 0o644)
       end
     end
@@ -809,6 +841,8 @@ module Catmonad
       write_dunst_config
       write_rofi_config
       write_gtk_settings
+      write_gtk2_settings
+      write_xresources
       update_xdg_dirs
       compile_xmonad
     end
@@ -834,14 +868,35 @@ module Catmonad
       width = 1280
       height = 720
       content = +"P6\n#{width} #{height}\n255\n"
-      height.times do |y|
-        width.times do |x|
-          r = (10 + ((x * 30) / width) + ((y * 8) / height)).clamp(0, 255)
-          g = (40 + ((x * 110) / width) + ((y * 40) / height)).clamp(0, 255)
-          b = (24 + ((x * 70) / width) + ((y * 100) / height)).clamp(0, 255)
-          content << [r, g, b].pack('C3')
+
+      if @aix_look_like
+        height.times do |y|
+          width.times do |x|
+            top_band = y < (height - 92)
+            if top_band
+              r = (126 + ((x * 18) / width) - ((y * 12) / height) + (((x / 7) + (y / 5)) % 2)).clamp(0, 255)
+              g = (136 + ((x * 16) / width) - ((y * 10) / height) + (((x / 9) + (y / 6)) % 2)).clamp(0, 255)
+              b = (148 + ((x * 20) / width) - ((y * 8) / height) + (((x / 11) + (y / 7)) % 2)).clamp(0, 255)
+            else
+              edge = y - (height - 92)
+              r = (92 + ((x * 8) / width) - (edge / 3)).clamp(0, 255)
+              g = (100 + ((x * 8) / width) - (edge / 3)).clamp(0, 255)
+              b = (108 + ((x * 10) / width) - (edge / 3)).clamp(0, 255)
+            end
+            content << [r, g, b].pack('C3')
+          end
+        end
+      else
+        height.times do |y|
+          width.times do |x|
+            r = (10 + ((x * 30) / width) + ((y * 8) / height)).clamp(0, 255)
+            g = (40 + ((x * 110) / width) + ((y * 40) / height)).clamp(0, 255)
+            b = (24 + ((x * 70) / width) + ((y * 100) / height)).clamp(0, 255)
+            content << [r, g, b].pack('C3')
+          end
         end
       end
+
       @files.write(path, content, mode: 0o644, owner: @user.uid, group: @user.gid)
     end
 
@@ -907,34 +962,63 @@ module Catmonad
     end
 
     def write_xmobar_config
-      xmobar = <<~CFG
-        Config {
-          font = "xft:Noto Sans:size=10:antialias=true",
-          additionalFonts = [ "xft:JetBrains Mono:size=10:antialias=true" ],
-          bgColor = "#111827",
-          fgColor = "#e5e7eb",
-          alpha = 230,
-          position = TopSize L 100 28,
-          lowerOnStart = True,
-          hideOnStart = False,
-          allDesktops = True,
-          persistent = True,
-          iconRoot = ".",
-          commands =
-            [ Run Date "%a %d %b  %H:%M" "date" 10
-            , Run Com "sh" ["-c", "pamixer --get-volume-human 2>/dev/null || pactl get-sink-volume @DEFAULT_SINK@ | head -n1 | awk '{print $5}' || echo n/a"] "vol" 20
-            , Run Com "sh" ["-c", "printf '%s' \"$USER\""] "user" 36000
-            ],
-          sepChar = "%",
-          alignSep = "}{",
-          template = " %user% }{ Vol: %vol%  |  %date% "
-        }
-      CFG
+      xmobar =
+        if @aix_look_like
+          <<~CFG
+            Config {
+              font = "xft:DejaVu Sans Mono:size=10:antialias=true",
+              additionalFonts = [],
+              bgColor = "#7d8791",
+              fgColor = "#101418",
+              alpha = 255,
+              position = BottomSize L 100 34,
+              border = TopB,
+              borderColor = "#cfd5dc",
+              lowerOnStart = True,
+              hideOnStart = False,
+              allDesktops = True,
+              persistent = True,
+              iconRoot = ".",
+              commands =
+                [ Run UnsafeStdinReader
+                , Run Date "%a %d %b  %H:%M" "date" 10
+                , Run Com "sh" ["-c", "printf '%s' \"$USER\""] "user" 36000
+                ],
+              sepChar = "%",
+              alignSep = "}{",
+              template = " %user%  %UnsafeStdinReader% }{ %date% "
+            }
+          CFG
+        else
+          <<~CFG
+            Config {
+              font = "xft:Noto Sans:size=10:antialias=true",
+              additionalFonts = [ "xft:JetBrains Mono:size=10:antialias=true" ],
+              bgColor = "#111827",
+              fgColor = "#e5e7eb",
+              alpha = 230,
+              position = TopSize L 100 28,
+              lowerOnStart = True,
+              hideOnStart = False,
+              allDesktops = True,
+              persistent = True,
+              iconRoot = ".",
+              commands =
+                [ Run Date "%a %d %b  %H:%M" "date" 10
+                , Run Com "sh" ["-c", "pamixer --get-volume-human 2>/dev/null || pactl get-sink-volume @DEFAULT_SINK@ | head -n1 | awk '{print $5}' || echo n/a"] "vol" 20
+                , Run Com "sh" ["-c", "printf '%s' \"$USER\""] "user" 36000
+                ],
+              sepChar = "%",
+              alignSep = "}{",
+              template = " %user% }{ Vol: %vol%  |  %date% "
+            }
+          CFG
+        end
       @files.write("#{@user.home}/.xmobarrc", xmobar, mode: 0o644, owner: @user.uid, group: @user.gid)
     end
 
     def write_xmonad_config
-      terminal = command_or_fallback(:terminal, 'xterm')
+      terminal = preferred_terminal_command
       browser = command_or_fallback(:browser, 'firefox')
       launcher = @resolver.package_for(:launcher) == 'rofi' ? 'rofi -show drun' : 'dmenu_run'
       file_manager = command_or_fallback(:file_manager, 'thunar')
@@ -953,8 +1037,10 @@ module Catmonad
       clipboard = command_or_fallback(:clipboard, 'copyq')
       notifications = command_or_fallback(:notifications, 'dunst')
       udiskie = resolved_udiskie_command
+      xrdb_cmd = command_for_optional(:xrdb)
 
       startup_lines = [
+        (@aix_look_like && xrdb_cmd ? %(spawnOnce "#{xrdb_cmd} -merge ~/.Xresources") : nil),
         %(spawnOnce "feh --bg-fill #{shell_escape(wallpaper)}"),
         %(spawnOnce "#{notifications}"),
         %(spawnOnce "#{nm_applet}"),
@@ -971,103 +1057,218 @@ module Catmonad
       brightness_up = command_for_optional(:brightness) ? 'brightnessctl set +10%' : 'true'
       brightness_down = command_for_optional(:brightness) ? 'brightnessctl set 10%-' : 'true'
 
-      config = <<~HS
-        import XMonad
-        import XMonad.Actions.CycleWS
-        import XMonad.Hooks.EwmhDesktops
-        import XMonad.Hooks.ManageDocks
-        import XMonad.Hooks.ManageHelpers (isDialog)
-        import XMonad.Hooks.SetWMName
-        import XMonad.Layout.NoBorders
-        import XMonad.Layout.Spacing
-        import XMonad.Util.EZConfig
-        import XMonad.Util.SpawnOnce
-        import Graphics.X11.ExtraTypes.XF86
-        import System.Exit
+      config =
+        if @aix_look_like
+          <<~HS
+            import XMonad
+            import XMonad.Actions.CycleWS
+            import XMonad.Hooks.DynamicLog
+            import XMonad.Hooks.EwmhDesktops
+            import XMonad.Hooks.ManageDocks
+            import XMonad.Hooks.ManageHelpers (isDialog)
+            import XMonad.Hooks.SetWMName
+            import XMonad.Layout.NoBorders
+            import XMonad.Util.EZConfig
+            import XMonad.Util.Run (spawnPipe)
+            import XMonad.Util.SpawnOnce
+            import Graphics.X11.ExtraTypes.XF86
+            import System.Exit
+            import System.IO (hPutStrLn)
 
-        myTerminal = #{terminal.dump}
-        myBrowser = #{browser.dump}
-        myLauncher = #{launcher.dump}
-        myFileManager = #{file_manager.dump}
-        myEditor = #{editor.dump}
-        myPdfViewer = #{pdf_viewer.dump}
-        myCalculator = #{calculator.dump}
-        myScreenshot = #{screenshot.dump}
-        mySessionMenu = #{session_menu.dump}
-        myLocker = #{locker.dump}
+            myTerminal = #{terminal.dump}
+            myBrowser = #{browser.dump}
+            myLauncher = #{launcher.dump}
+            myFileManager = #{file_manager.dump}
+            myEditor = #{editor.dump}
+            myPdfViewer = #{pdf_viewer.dump}
+            myCalculator = #{calculator.dump}
+            myScreenshot = #{screenshot.dump}
+            mySessionMenu = #{session_menu.dump}
+            myLocker = #{locker.dump}
 
-        myModMask = mod4Mask
-        myBorderWidth = 2
-        myNormalBorderColor = "#374151"
-        myFocusedBorderColor = "#22c55e"
+            myModMask = mod4Mask
+            myBorderWidth = 3
+            myNormalBorderColor = "#5f6973"
+            myFocusedBorderColor = "#34597e"
 
-        myWorkspaces = ["1:web","2:term","3:code","4:files","5:media","6","7","8","9"]
+            myWorkspaces = ["1:Front","2:Term","3:Code","4:Files","5:Media","6:Net","7:Docs","8:Ops","9:Misc"]
 
-        myLayout =
-          avoidStruts $
-          smartBorders $
-          spacingWithEdge 6 $
-          tiled ||| Mirror tiled ||| Full
-          where
-            tiled = Tall 1 (3/100) (1/2)
+            myLayout =
+              avoidStruts $
+              smartBorders $
+              tiled ||| Mirror tiled ||| Full
+              where
+                tiled = Tall 1 (3/100) (1/2)
 
-        myStartupHook = do
-          setWMName "LG3D"
-          spawnOnce "pkill xmobar >/dev/null 2>&1 || true"
-          spawnOnce "xmobar -x 0 ~/.xmobarrc"
-        #{startup_lines.map { |line| "  #{line}" }.join("\n")}
+            myStartupHook = do
+              setWMName "LG3D"
+            #{startup_lines.map { |line| "  #{line}" }.join("\n")}
 
-        myManageHook =
-          composeAll
-            [ className =? "feh" --> doFloat
-            , className =? "Pavucontrol" --> doFloat
-            , className =? "Blueman-manager" --> doFloat
-            , isDialog --> doFloat
-            ]
+            myManageHook =
+              composeAll
+                [ className =? "feh" --> doFloat
+                , className =? "Pavucontrol" --> doFloat
+                , className =? "Blueman-manager" --> doFloat
+                , isDialog --> doFloat
+                ]
 
-        myKeys =
-          [ ("M-<Return>", spawn myTerminal)
-          , ("M-d", spawn myLauncher)
-          , ("M-b", spawn myBrowser)
-          , ("M-f", spawn myFileManager)
-          , ("M-e", spawn myEditor)
-          , ("M-p", spawn myPdfViewer)
-          , ("M-c", spawn myCalculator)
-          , ("M-S-l", spawn myLocker)
-          , ("M-S-e", spawn mySessionMenu)
-          , ("M-S-s", spawn myScreenshot)
-          , ("M-<Tab>", toggleWS)
-          , ("M-S-r", spawn "xmonad --recompile && pkill xmobar >/dev/null 2>&1 || true && xmonad --restart")
-          , ("M-S-q", io (exitWith ExitSuccess))
-          , ("M-S-c", kill)
-          , ("M-<Left>", prevWS)
-          , ("M-<Right>", nextWS)
-          , ("M-S-<Left>", shiftToPrev >> prevWS)
-          , ("M-S-<Right>", shiftToNext >> nextWS)
-          , ("M-<Space>", sendMessage NextLayout)
-          , ("M-n", refresh)
-          , ("<Print>", spawn myScreenshot)
-          , ("<XF86AudioRaiseVolume>", spawn "pactl set-sink-volume @DEFAULT_SINK@ +5% || amixer -q sset Master 5%+")
-          , ("<XF86AudioLowerVolume>", spawn "pactl set-sink-volume @DEFAULT_SINK@ -5% || amixer -q sset Master 5%-")
-          , ("<XF86AudioMute>", spawn "pactl set-sink-mute @DEFAULT_SINK@ toggle || amixer -q sset Master toggle")
-          , ("<XF86MonBrightnessUp>", spawn #{brightness_up.dump})
-          , ("<XF86MonBrightnessDown>", spawn #{brightness_down.dump})
-          ]
+            myKeys =
+              [ ("M-<Return>", spawn myTerminal)
+              , ("M-d", spawn myLauncher)
+              , ("M-b", spawn myBrowser)
+              , ("M-f", spawn myFileManager)
+              , ("M-e", spawn myEditor)
+              , ("M-p", spawn myPdfViewer)
+              , ("M-c", spawn myCalculator)
+              , ("M-S-l", spawn myLocker)
+              , ("M-S-e", spawn mySessionMenu)
+              , ("M-S-s", spawn myScreenshot)
+              , ("M-<Tab>", toggleWS)
+              , ("M-S-r", spawn "xmonad --recompile && pkill xmobar >/dev/null 2>&1 || true && xmonad --restart")
+              , ("M-S-q", io (exitWith ExitSuccess))
+              , ("M-S-c", kill)
+              , ("M-<Left>", prevWS)
+              , ("M-<Right>", nextWS)
+              , ("M-S-<Left>", shiftToPrev >> prevWS)
+              , ("M-S-<Right>", shiftToNext >> nextWS)
+              , ("M-<Space>", sendMessage NextLayout)
+              , ("M-n", refresh)
+              , ("<Print>", spawn myScreenshot)
+              , ("<XF86AudioRaiseVolume>", spawn "pactl set-sink-volume @DEFAULT_SINK@ +5% || amixer -q sset Master 5%+")
+              , ("<XF86AudioLowerVolume>", spawn "pactl set-sink-volume @DEFAULT_SINK@ -5% || amixer -q sset Master 5%-")
+              , ("<XF86AudioMute>", spawn "pactl set-sink-mute @DEFAULT_SINK@ toggle || amixer -q sset Master toggle")
+              , ("<XF86MonBrightnessUp>", spawn #{brightness_up.dump})
+              , ("<XF86MonBrightnessDown>", spawn #{brightness_down.dump})
+              ]
 
-        main =
-          xmonad . ewmhFullscreen . ewmh . docks $ def
-            { terminal = myTerminal
-            , modMask = myModMask
-            , borderWidth = myBorderWidth
-            , normalBorderColor = myNormalBorderColor
-            , focusedBorderColor = myFocusedBorderColor
-            , workspaces = myWorkspaces
-            , layoutHook = myLayout
-            , startupHook = myStartupHook
-            , manageHook = manageDocks <+> myManageHook <+> manageHook def
-            }
-            `additionalKeysP` myKeys
-      HS
+            myXmobarPP h =
+              xmobarPP
+                { ppOutput = hPutStrLn h
+                , ppCurrent = xmobarColor "#101418" "#d5b66a" . wrap " " " "
+                , ppVisible = xmobarColor "#101418" "#95a3b1" . wrap " " " "
+                , ppHidden = xmobarColor "#101418" "#b4bec8" . wrap " " " "
+                , ppHiddenNoWindows = xmobarColor "#505861" "#b4bec8" . wrap " " " "
+                , ppTitle = xmobarColor "#101418" "" . shorten 52
+                , ppSep = "  |  "
+                , ppWsSep = " "
+                , ppOrder = \(ws:l:t:_) -> [ws, t]
+                }
+
+            main = do
+              xmproc <- spawnPipe "xmobar -x 0 ~/.xmobarrc"
+              xmonad . ewmhFullscreen . ewmh . docks $ def
+                { terminal = myTerminal
+                , modMask = myModMask
+                , borderWidth = myBorderWidth
+                , normalBorderColor = myNormalBorderColor
+                , focusedBorderColor = myFocusedBorderColor
+                , workspaces = myWorkspaces
+                , layoutHook = myLayout
+                , startupHook = myStartupHook
+                , manageHook = manageDocks <+> myManageHook <+> manageHook def
+                , logHook = dynamicLogWithPP (myXmobarPP xmproc)
+                }
+                `additionalKeysP` myKeys
+          HS
+        else
+          <<~HS
+            import XMonad
+            import XMonad.Actions.CycleWS
+            import XMonad.Hooks.EwmhDesktops
+            import XMonad.Hooks.ManageDocks
+            import XMonad.Hooks.ManageHelpers (isDialog)
+            import XMonad.Hooks.SetWMName
+            import XMonad.Layout.NoBorders
+            import XMonad.Layout.Spacing
+            import XMonad.Util.EZConfig
+            import XMonad.Util.SpawnOnce
+            import Graphics.X11.ExtraTypes.XF86
+            import System.Exit
+
+            myTerminal = #{terminal.dump}
+            myBrowser = #{browser.dump}
+            myLauncher = #{launcher.dump}
+            myFileManager = #{file_manager.dump}
+            myEditor = #{editor.dump}
+            myPdfViewer = #{pdf_viewer.dump}
+            myCalculator = #{calculator.dump}
+            myScreenshot = #{screenshot.dump}
+            mySessionMenu = #{session_menu.dump}
+            myLocker = #{locker.dump}
+
+            myModMask = mod4Mask
+            myBorderWidth = 2
+            myNormalBorderColor = "#374151"
+            myFocusedBorderColor = "#22c55e"
+
+            myWorkspaces = ["1:web","2:term","3:code","4:files","5:media","6","7","8","9"]
+
+            myLayout =
+              avoidStruts $
+              smartBorders $
+              spacingWithEdge 6 $
+              tiled ||| Mirror tiled ||| Full
+              where
+                tiled = Tall 1 (3/100) (1/2)
+
+            myStartupHook = do
+              setWMName "LG3D"
+              spawnOnce "pkill xmobar >/dev/null 2>&1 || true"
+              spawnOnce "xmobar -x 0 ~/.xmobarrc"
+            #{startup_lines.reject { |line| line.include?('xrdb -merge') }.map { |line| "  #{line}" }.join("\n")}
+
+            myManageHook =
+              composeAll
+                [ className =? "feh" --> doFloat
+                , className =? "Pavucontrol" --> doFloat
+                , className =? "Blueman-manager" --> doFloat
+                , isDialog --> doFloat
+                ]
+
+            myKeys =
+              [ ("M-<Return>", spawn myTerminal)
+              , ("M-d", spawn myLauncher)
+              , ("M-b", spawn myBrowser)
+              , ("M-f", spawn myFileManager)
+              , ("M-e", spawn myEditor)
+              , ("M-p", spawn myPdfViewer)
+              , ("M-c", spawn myCalculator)
+              , ("M-S-l", spawn myLocker)
+              , ("M-S-e", spawn mySessionMenu)
+              , ("M-S-s", spawn myScreenshot)
+              , ("M-<Tab>", toggleWS)
+              , ("M-S-r", spawn "xmonad --recompile && pkill xmobar >/dev/null 2>&1 || true && xmonad --restart")
+              , ("M-S-q", io (exitWith ExitSuccess))
+              , ("M-S-c", kill)
+              , ("M-<Left>", prevWS)
+              , ("M-<Right>", nextWS)
+              , ("M-S-<Left>", shiftToPrev >> prevWS)
+              , ("M-S-<Right>", shiftToNext >> nextWS)
+              , ("M-<Space>", sendMessage NextLayout)
+              , ("M-n", refresh)
+              , ("<Print>", spawn myScreenshot)
+              , ("<XF86AudioRaiseVolume>", spawn "pactl set-sink-volume @DEFAULT_SINK@ +5% || amixer -q sset Master 5%+")
+              , ("<XF86AudioLowerVolume>", spawn "pactl set-sink-volume @DEFAULT_SINK@ -5% || amixer -q sset Master 5%-")
+              , ("<XF86AudioMute>", spawn "pactl set-sink-mute @DEFAULT_SINK@ toggle || amixer -q sset Master toggle")
+              , ("<XF86MonBrightnessUp>", spawn #{brightness_up.dump})
+              , ("<XF86MonBrightnessDown>", spawn #{brightness_down.dump})
+              ]
+
+            main =
+              xmonad . ewmhFullscreen . ewmh . docks $ def
+                { terminal = myTerminal
+                , modMask = myModMask
+                , borderWidth = myBorderWidth
+                , normalBorderColor = myNormalBorderColor
+                , focusedBorderColor = myFocusedBorderColor
+                , workspaces = myWorkspaces
+                , layoutHook = myLayout
+                , startupHook = myStartupHook
+                , manageHook = manageDocks <+> myManageHook <+> manageHook def
+                }
+                `additionalKeysP` myKeys
+          HS
+        end
 
       @files.write("#{@user.home}/.xmonad/xmonad.hs", config, mode: 0o644, owner: @user.uid, group: @user.gid)
     end
@@ -1081,158 +1282,354 @@ module Catmonad
     end
 
     def write_picom_config
-      conf = <<~CONF
-        backend = "xrender";
-        vsync = true;
-        corner-radius = 8;
-        rounded-corners-exclude = [ "window_type = 'dock'", "window_type = 'desktop'" ];
-        shadow = true;
-        shadow-radius = 18;
-        shadow-opacity = 0.18;
-        fading = true;
-        fade-in-step = 0.03;
-        fade-out-step = 0.03;
-        inactive-opacity = 1.0;
-        active-opacity = 1.0;
-        frame-opacity = 1.0;
-        mark-wmwin-focused = true;
-        mark-ovredir-focused = true;
-        detect-rounded-corners = true;
-        detect-client-opacity = true;
-        use-damage = true;
-        blur-method = "none";
-      CONF
+      conf =
+        if @aix_look_like
+          <<~CONF
+            backend = "xrender";
+            vsync = false;
+            shadow = false;
+            fading = false;
+            inactive-opacity = 1.0;
+            active-opacity = 1.0;
+            frame-opacity = 1.0;
+            mark-wmwin-focused = true;
+            mark-ovredir-focused = true;
+            detect-client-opacity = true;
+            use-damage = true;
+            blur-method = "none";
+            corner-radius = 0;
+            rounded-corners-exclude = [ ];
+          CONF
+        else
+          <<~CONF
+            backend = "xrender";
+            vsync = true;
+            corner-radius = 8;
+            rounded-corners-exclude = [ "window_type = 'dock'", "window_type = 'desktop'" ];
+            shadow = true;
+            shadow-radius = 18;
+            shadow-opacity = 0.18;
+            fading = true;
+            fade-in-step = 0.03;
+            fade-out-step = 0.03;
+            inactive-opacity = 1.0;
+            active-opacity = 1.0;
+            frame-opacity = 1.0;
+            mark-wmwin-focused = true;
+            mark-ovredir-focused = true;
+            detect-rounded-corners = true;
+            detect-client-opacity = true;
+            use-damage = true;
+            blur-method = "none";
+          CONF
+        end
       @files.write("#{@user.home}/.config/picom/picom.conf", conf, mode: 0o644, owner: @user.uid, group: @user.gid)
     end
 
     def write_dunst_config
-      conf = <<~CONF
-        [global]
-        monitor = 0
-        follow = mouse
-        width = 360
-        height = 300
-        origin = top-right
-        offset = 18x40
-        progress_bar = true
-        progress_bar_height = 8
-        frame_width = 2
-        gap_size = 8
-        separator_height = 2
-        padding = 12
-        horizontal_padding = 12
-        transparency = 0
-        corner_radius = 10
-        font = Noto Sans 10
-        line_height = 0
-        markup = full
-        format = "<b>%s</b>\\n%b"
-        alignment = left
-        icon_position = left
-        min_icon_size = 24
-        max_icon_size = 48
-        show_age_threshold = 60
-        word_wrap = true
-        sort = yes
-        idle_threshold = 120
-        history_length = 20
-        browser = xdg-open
-        always_run_script = true
-        title = Dunst
-        class = Dunst
-        ignore_newline = no
-        stack_duplicates = true
-        hide_duplicate_count = false
-        frame_color = "#22c55e"
-        separator_color = frame
-        background = "#111827"
-        foreground = "#f9fafb"
-        highlight = "#22c55e"
-        timeout = 8
+      conf =
+        if @aix_look_like
+          <<~CONF
+            [global]
+            monitor = 0
+            follow = mouse
+            width = 360
+            height = 240
+            origin = top-right
+            offset = 12x12
+            progress_bar = false
+            frame_width = 2
+            gap_size = 6
+            separator_height = 2
+            padding = 10
+            horizontal_padding = 10
+            transparency = 0
+            corner_radius = 0
+            font = DejaVu Sans Mono 10
+            line_height = 0
+            markup = full
+            format = "<b>%s</b>\n%b"
+            alignment = left
+            icon_position = left
+            min_icon_size = 24
+            max_icon_size = 48
+            show_age_threshold = 60
+            word_wrap = true
+            sort = yes
+            idle_threshold = 120
+            history_length = 20
+            browser = xdg-open
+            always_run_script = true
+            title = Dunst
+            class = Dunst
+            ignore_newline = no
+            stack_duplicates = true
+            hide_duplicate_count = false
+            frame_color = "#49545f"
+            separator_color = frame
+            background = "#c0c8d0"
+            foreground = "#111418"
+            highlight = "#34597e"
+            timeout = 8
 
-        [urgency_low]
-        timeout = 4
+            [urgency_low]
+            timeout = 4
 
-        [urgency_normal]
-        timeout = 8
+            [urgency_normal]
+            timeout = 8
 
-        [urgency_critical]
-        background = "#7f1d1d"
-        foreground = "#ffffff"
-        frame_color = "#ef4444"
-        timeout = 0
-      CONF
+            [urgency_critical]
+            background = "#e3d7d7"
+            foreground = "#111418"
+            frame_color = "#8b4141"
+            timeout = 0
+          CONF
+        else
+          <<~CONF
+            [global]
+            monitor = 0
+            follow = mouse
+            width = 360
+            height = 300
+            origin = top-right
+            offset = 18x40
+            progress_bar = true
+            progress_bar_height = 8
+            frame_width = 2
+            gap_size = 8
+            separator_height = 2
+            padding = 12
+            horizontal_padding = 12
+            transparency = 0
+            corner_radius = 10
+            font = Noto Sans 10
+            line_height = 0
+            markup = full
+            format = "<b>%s</b>\n%b"
+            alignment = left
+            icon_position = left
+            min_icon_size = 24
+            max_icon_size = 48
+            show_age_threshold = 60
+            word_wrap = true
+            sort = yes
+            idle_threshold = 120
+            history_length = 20
+            browser = xdg-open
+            always_run_script = true
+            title = Dunst
+            class = Dunst
+            ignore_newline = no
+            stack_duplicates = true
+            hide_duplicate_count = false
+            frame_color = "#22c55e"
+            separator_color = frame
+            background = "#111827"
+            foreground = "#f9fafb"
+            highlight = "#22c55e"
+            timeout = 8
+
+            [urgency_low]
+            timeout = 4
+
+            [urgency_normal]
+            timeout = 8
+
+            [urgency_critical]
+            background = "#7f1d1d"
+            foreground = "#ffffff"
+            frame_color = "#ef4444"
+            timeout = 0
+          CONF
+        end
       @files.write("#{@user.home}/.config/dunst/dunstrc", conf, mode: 0o644, owner: @user.uid, group: @user.gid)
     end
 
     def write_rofi_config
-      conf = <<~CONF
-        configuration {
-          modi: "drun,run,window";
-          show-icons: true;
-          icon-theme: "Papirus";
-          drun-display-format: "{name}";
-          font: "Noto Sans 11";
-          sidebar-mode: true;
-          display-drun: "Apps";
-          display-run: "Run";
-          display-window: "Windows";
-        }
+      conf =
+        if @aix_look_like
+          <<~CONF
+            configuration {
+              modi: "drun,run,window";
+              show-icons: false;
+              drun-display-format: "{name}";
+              font: "DejaVu Sans Mono 10";
+              sidebar-mode: false;
+              display-drun: "Programs";
+              display-run: "Command";
+              display-window: "Windows";
+            }
 
-        * {
-          background:     #111827ee;
-          background-alt: #1f2937ff;
-          foreground:     #f9fafbff;
-          selected:       #22c55eff;
-          active:         #93c5fdff;
-          urgent:         #f87171ff;
-          border:         #22c55eff;
-        }
+            * {
+              background:          #bcc6cfff;
+              background-alt:      #cfd6ddff;
+              foreground:          #101418ff;
+              selected:            #34597eff;
+              selected-foreground: #ffffffff;
+              active:              #d5b66aff;
+              urgent:              #8b4141ff;
+              border:              #66717cff;
+            }
 
-        window {
-          width: 45%;
-          border: 2px;
-          border-color: @border;
-          border-radius: 12px;
-          background-color: @background;
-          padding: 14px;
-        }
+            window {
+              width: 50%;
+              border: 3px;
+              border-color: @border;
+              border-radius: 0px;
+              background-color: @background;
+              padding: 10px;
+            }
 
-        mainbox { spacing: 10px; }
-        inputbar {
-          background-color: @background-alt;
-          border-radius: 10px;
-          padding: 10px;
-        }
-        listview {
-          lines: 10;
-          columns: 1;
-          spacing: 8px;
-          scrollbar: true;
-          padding: 6px 0px;
-        }
-        element {
-          padding: 10px;
-          border-radius: 10px;
-        }
-        element selected {
-          background-color: @selected;
-          text-color: #0b1220ff;
-        }
-      CONF
+            mainbox { spacing: 8px; }
+            inputbar {
+              background-color: @background-alt;
+              border: 2px;
+              border-color: @border;
+              border-radius: 0px;
+              padding: 8px;
+            }
+            listview {
+              lines: 10;
+              columns: 1;
+              spacing: 4px;
+              scrollbar: false;
+              padding: 6px 0px;
+            }
+            element {
+              padding: 8px;
+              border: 1px;
+              border-radius: 0px;
+              border-color: transparent;
+            }
+            element selected {
+              background-color: @selected;
+              text-color: @selected-foreground;
+              border-color: @border;
+            }
+          CONF
+        else
+          <<~CONF
+            configuration {
+              modi: "drun,run,window";
+              show-icons: true;
+              icon-theme: "Papirus";
+              drun-display-format: "{name}";
+              font: "Noto Sans 11";
+              sidebar-mode: true;
+              display-drun: "Apps";
+              display-run: "Run";
+              display-window: "Windows";
+            }
+
+            * {
+              background:     #111827ee;
+              background-alt: #1f2937ff;
+              foreground:     #f9fafbff;
+              selected:       #22c55eff;
+              active:         #93c5fdff;
+              urgent:         #f87171ff;
+              border:         #22c55eff;
+            }
+
+            window {
+              width: 45%;
+              border: 2px;
+              border-color: @border;
+              border-radius: 12px;
+              background-color: @background;
+              padding: 14px;
+            }
+
+            mainbox { spacing: 10px; }
+            inputbar {
+              background-color: @background-alt;
+              border-radius: 10px;
+              padding: 10px;
+            }
+            listview {
+              lines: 10;
+              columns: 1;
+              spacing: 8px;
+              scrollbar: true;
+              padding: 6px 0px;
+            }
+            element {
+              padding: 10px;
+              border-radius: 10px;
+            }
+            element selected {
+              background-color: @selected;
+              text-color: #0b1220ff;
+            }
+          CONF
+        end
       @files.write("#{@user.home}/.config/rofi/config.rasi", conf, mode: 0o644, owner: @user.uid, group: @user.gid)
     end
 
     def write_gtk_settings
-      settings = <<~CONF
-        [Settings]
-        gtk-theme-name=Adwaita
-        gtk-icon-theme-name=Papirus
-        gtk-font-name=Noto Sans 10
-        gtk-cursor-theme-name=Breeze
-        gtk-application-prefer-dark-theme=0
-      CONF
+      settings =
+        if @aix_look_like
+          <<~CONF
+            [Settings]
+            gtk-theme-name=Raleigh
+            gtk-icon-theme-name=Adwaita
+            gtk-font-name=DejaVu Sans 10
+            gtk-cursor-theme-name=Adwaita
+            gtk-toolbar-style=GTK_TOOLBAR_BOTH_HORIZ
+            gtk-button-images=1
+            gtk-menu-images=1
+            gtk-application-prefer-dark-theme=0
+          CONF
+        else
+          <<~CONF
+            [Settings]
+            gtk-theme-name=Adwaita
+            gtk-icon-theme-name=Papirus
+            gtk-font-name=Noto Sans 10
+            gtk-cursor-theme-name=Breeze
+            gtk-application-prefer-dark-theme=0
+          CONF
+        end
       @files.write("#{@user.home}/.config/gtk-3.0/settings.ini", settings, mode: 0o644, owner: @user.uid, group: @user.gid)
+    end
+
+    def write_gtk2_settings
+      return unless @aix_look_like
+
+      settings = <<~CONF
+        gtk-theme-name="Raleigh"
+        gtk-icon-theme-name="Adwaita"
+        gtk-font-name="DejaVu Sans 10"
+        gtk-button-images=1
+        gtk-menu-images=1
+      CONF
+      @files.write("#{@user.home}/.gtkrc-2.0", settings, mode: 0o644, owner: @user.uid, group: @user.gid)
+    end
+
+    def write_xresources
+      return unless @aix_look_like
+
+      resources = <<~CONF
+        ! Catmonad AIX-like X resources
+        XTerm*faceName: DejaVu Sans Mono
+        XTerm*faceSize: 10
+        XTerm*background: #101418
+        XTerm*foreground: #e6ebef
+        XTerm*cursorColor: #d5b66a
+        XTerm*borderColor: #5f6973
+        XTerm*internalBorder: 6
+        XTerm*saveLines: 5000
+        XTerm*scrollBar: true
+        XTerm*rightScrollBar: true
+        XTerm*toolBar: false
+        XTerm*utf8: 2
+        xmessage*font: fixed
+        xclock*analog: true
+        *background: #bcc6cf
+        *foreground: #101418
+        *highlightColor: #34597e
+      CONF
+      @files.write("#{@user.home}/.Xresources", resources, mode: 0o644, owner: @user.uid, group: @user.gid)
     end
 
     def update_xdg_dirs
@@ -1260,6 +1657,15 @@ module Catmonad
       else
         @shell.run(*cmd, allow_failure: allow_failure)
       end
+    end
+
+    def preferred_terminal_command
+      if @aix_look_like
+        retro = command_for_optional(:retro_terminal)
+        return retro if retro && !retro.to_s.empty?
+      end
+
+      command_or_fallback(:terminal, 'xterm')
     end
 
     def command_or_fallback(component_name, fallback)
@@ -1297,6 +1703,7 @@ module Catmonad
       else
         @log.ok('provisioning completed')
         @log.info("target user session can be selected as 'Catmonad' from the display manager")
+        @log.info('AIX-like profile applied') if @aix_look_like
       end
     end
 
@@ -1306,6 +1713,7 @@ module Catmonad
       @summary.each { |line| puts "  - #{line}" }
       puts "  - target user: #{@user.username}"
       puts "  - display manager: #{@resolver.package_for(:display_manager)}"
+      puts "  - aix-look-like: #{@aix_look_like ? 'enabled' : 'disabled'}"
       puts "  - xmonad runtime package: #{@resolver.package_for(:xmonad_runtime)}"
       puts "  - xmonad devel package: #{@resolver.package_for(:xmonad_devel)}"
       puts "  - xmonad-contrib devel package: #{@resolver.package_for(:xmonad_contrib_devel)}"
@@ -1325,38 +1733,67 @@ end
 def usage!
   warn <<~USAGE
     usage:
-      #{$PROGRAM_NAME} --test
-      #{$PROGRAM_NAME} --apply
-      #{$PROGRAM_NAME} --for USER
-      #{$PROGRAM_NAME} --for-testing USER
+      #{$PROGRAM_NAME} --test [--aix-look-like]
+      #{$PROGRAM_NAME} --apply [--aix-look-like]
+      #{$PROGRAM_NAME} --for USER [--aix-look-like]
+      #{$PROGRAM_NAME} --for-testing USER [--aix-look-like]
       #{$PROGRAM_NAME} --how-to-use
   USAGE
   exit 1
 end
 
 def parse_cli!(argv)
-  case argv
-  when ['--test']
-    { mode: :test, explicit_user: nil, help: false }
-  when ['--apply']
-    { mode: :apply, explicit_user: nil, help: false }
-  when ['--how-to-use']
-    { mode: nil, explicit_user: nil, help: true }
-  else
-    if argv.length == 2 && argv[0] == '--for'
-      user = argv[1].to_s.strip
+  mode = nil
+  explicit_user = nil
+  help = false
+  aix_look_like = false
+
+  i = 0
+  while i < argv.length
+    arg = argv[i]
+
+    case arg
+    when '--test'
+      raise Catmonad::FatalError, 'multiple execution modes were provided' if mode
+      mode = :test
+    when '--apply'
+      raise Catmonad::FatalError, 'multiple execution modes were provided' if mode
+      mode = :apply
+    when '--for'
+      raise Catmonad::FatalError, 'multiple execution modes were provided' if mode
+      i += 1
+      usage! if i >= argv.length
+      user = argv[i].to_s.strip
       raise Catmonad::FatalError, 'missing username for --for' if user.empty?
-      return { mode: :apply, explicit_user: user, help: false }
-    end
-
-    if argv.length == 2 && argv[0] == '--for-testing'
-      user = argv[1].to_s.strip
+      explicit_user = user
+      mode = :apply
+    when '--for-testing'
+      raise Catmonad::FatalError, 'multiple execution modes were provided' if mode
+      i += 1
+      usage! if i >= argv.length
+      user = argv[i].to_s.strip
       raise Catmonad::FatalError, 'missing username for --for-testing' if user.empty?
-      return { mode: :test, explicit_user: user, help: false }
+      explicit_user = user
+      mode = :test
+    when '--how-to-use'
+      help = true
+    when '--aix-look-like'
+      aix_look_like = true
+    else
+      usage!
     end
 
-    usage!
+    i += 1
   end
+
+  if help
+    raise Catmonad::FatalError, '--how-to-use cannot be combined with execution flags' if mode || explicit_user || aix_look_like
+    return { mode: nil, explicit_user: nil, help: true, aix_look_like: false }
+  end
+
+  usage! unless mode
+
+  { mode: mode, explicit_user: explicit_user, help: false, aix_look_like: aix_look_like }
 end
 
 begin
@@ -1369,7 +1806,8 @@ begin
 
   Catmonad::Provisioner.new(
     mode: parsed[:mode],
-    explicit_user: parsed[:explicit_user]
+    explicit_user: parsed[:explicit_user],
+    aix_look_like: parsed[:aix_look_like]
   ).run
 rescue Catmonad::FatalError => e
   warn "[ERROR] #{e.message}"
